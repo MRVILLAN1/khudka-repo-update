@@ -393,7 +393,37 @@ logging.getLogger("asyncio").setLevel(logging.ERROR)
 # Telegram me CHALTA hai par bot ko nahi dikhta, PDF nikal jata hai.
 # Iska matlab video ka media type hi alag hai; ab log se hi pata
 # chalega wo kya hai — paid/locked hai ya kuch aur.
-VERSION = "v126"
+# v127 (2026-11-24, on v126): /groups — user ne manga: ID par jitne
+# copyright group hain wo dikhao, 1 click se sabse exit ho jaye.
+# Telegram me koi 'copyright' label nahi hota, isliye /groups ID ke
+# saare groups/supergroups/channels list karta hai (userbot ke
+# get_dialogs se) aur 'Sabse Exit Karo' button deta hai — doosri
+# baar confirm karne par userbot ek-ek karke leave_chat karta hai
+# (1s gap, FloodWait par retry). Bot ke apne log group, backup
+# channel aur auto-dest (Saved) ko list se bahar rakha gaya hai;
+# jin groups ka user creator hai wo leave nahi hote (fail me
+# report hote hain).
+# v128 (2026-11-24, on v127): user ne saaf kiya — SIRF wahi group
+# hatana hai jipr copyright aaya hai. Telegram jab copyright action
+# leta hai to restriction_reason me reason 'copyright' aata hai
+# (Pyrogram: Chat.restrictions, Restriction.reason). /groups ab
+# copyright wale alag section me dikhata hai aur 'Copyright wale
+# chhodo' button sirf unhe chhodta hai; 'Sabhi chhodo' bhi hai.
+# Khud ke banaye hue (is_creator) chats ko list se bahar rakha
+# gaya hai (leave nahi ho sakte). Imaandaar limit: sirf wahi
+# group copyright dikhega jis par Telegram ne asal me restriction
+# lagayi ho; warning aayi ho par restriction na lagi ho to wo
+# 'Baaki' me aayega. /removecopyright command bhi hai — wahi
+# copyright filter, par sirf copyright wale dikhata hai aur sirf
+# unhe chhodne ka button deta hai; /groups poori list deta hai.
+# v129 (2026-11-24, on v128): user ne /groups HATA diya — sirf
+# /removecopyright rahega. Uska kaam: pehle bataye ID par kitne
+# channel aur kitne group par copyright aaya hai (count + list),
+# phir 1 click me saare copyright wale channel/group se remove
+# ho jayein. Isliye handler sirf copyright wale collect karta hai,
+# count channel/group alag-alag dikhata hai, aur callbacks sirf
+# rc_leave/rc_confirm/rc_cancel hain (groups_ routing hata diya).
+VERSION = "v129"
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
 # nahi aana chahiye, jaise v51 se pehle tha. v90 ne pehli file ka prefetch
 # download silent kiya tha, par prefetch fail hone par upload_one ka
@@ -621,6 +651,7 @@ if SESSION_STRING and len(SESSION_STRING) > 30:
 USER_STATES = {}
 SETCHANNEL_STATES = {}  # v102: uid -> {"step": "WAITING_ID"}
 PUBLIC_STATES = {}  # v104: /public hata diya gaya (v101) — sirf state cleanup ke liye bacha hai
+_RC_PENDING = {}  # v129: uid -> [chat_id, ...] (/removecopyright copyright list, 1-click leave ke liye)
 ACTIVE_BATCHES = {}  # user_id -> asyncio.Event (cancel flag)
 LOGIN_STATES = {}  # user_id -> {"step", "phone", "phone_code_hash", "tmp"}
 USER_CLIENTS = {}  # user_id -> running pyrogram Client (per-user userbot)
@@ -5824,6 +5855,7 @@ COMMANDS_TEXT = (
     "`/buy` — Premium\n"
     "`/help` — Guide\n"
     "`/cancel` — Stop current task\n"
+    "`/removecopyright` — Sirf copyright wale groups dikhao, 1 click se unhe chhodo\n"
     "Send a link directly for a single file.\n\n"
     "**Owner:** `/premium <id> <amount> <unit>` • `/normal <id>` • `/unallow` • `/users`"
 )
@@ -6506,6 +6538,9 @@ async def help_handler(client, message):
         "• v124 — /check diagnostic: ek message ka link do, bot batayega usme use kya dikhta hai (video/photo/text/khaali) + batch shuru hote hi log me source ka naam aayega.\n"
         "• v125 — /check ab RAW media type bhi dikhata hai: paid/locked video (Stars) MessageMediaUnsupported aayega, to saaf pata chalega bot use kyun nahi dekh sakta.\n"
         "• v126 — batch khud pehli NO MEDIA/TEXT fail par raw media type log me likhega ([RAW-MEDIA]), /check chalane ki zaroorat nahi.\n"
+        "• v127 — /groups: ID ke saare groups/channels dikhao, 1 click (confirm ke saath) se sabse exit karo; bot ke log/backup/auto-dest safe rahenge.\n"
+        "• v128 — /groups ab copyright wale alag dikhata hai (Telegram ki restriction me 'copyright' ho to) — 1 click se SIRF copyright wale chhodo, ya sabhi; khud ke banaye hue list me nahi aate. /removecopyright command bhi hai — sirf copyright wale dikhata/chhodta hai.\n"
+        "• v129 — /groups HATA DIYA, sirf /removecopyright hai: pehle batayega kitne channel aur kitne group par copyright aaya hai (count + list), phir 1 click me saare copyright wale chhut jayenge.\n"
         "\n"
         "1. /login — Apne number se sign in karo (OTP aayega, phir 2FA ho to wo bhi). Bina login ke private groups/channels nahi khulenge.\n"
         "2. /logout — Session khatam karo.\n"
@@ -6691,6 +6726,224 @@ async def check_handler(client, message):
     if raw_err:
         _reply += f"\n\n(Raw check me error: `{raw_err}`)"
     await message.reply_text(_reply, parse_mode=enums.ParseMode.MARKDOWN)
+
+
+def _groups_is_copyright(chat):
+    """v128: chat par copyright restriction hai ya nahi. Telegram jab kisi
+    group/channel par copyright action leta hai to restriction_reason me
+    reason 'copyright' aata hai (Pyrogram use Chat.restrictions me deta hai)."""
+    try:
+        _rs = getattr(chat, "restrictions", None) or []
+        for _r in _rs:
+            _reason = (getattr(_r, "reason", "") or "")
+            _text = (getattr(_r, "text", "") or "")
+            if "copyright" in (_reason + " " + _text).lower():
+                return True
+    except Exception:
+        pass
+    return False
+
+
+async def _rc_leave_prompt(client, query):
+    """v129: 'Saare copyright wale chhodo' dabane par confirm screen."""
+    uid = query.from_user.id
+    _ids = _RC_PENDING.get(uid) or []
+    if not _ids:
+        try:
+            await query.answer("List khatam ho gayi — dobara /removecopyright chalao.", show_alert=True)
+        except Exception:
+            pass
+        return
+    try:
+        await query.answer()
+    except Exception:
+        pass
+    _kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"✅ Haan, saare copyright wale chhodo ({len(_ids)})", callback_data="rc_confirm")],
+        [InlineKeyboardButton("❌ Cancel", callback_data="rc_cancel")],
+    ])
+    _text = (
+        f"⚠️ **Pakka? {len(_ids)} copyright wale channels/groups se exit hoga.**\n\n"
+        "Ye wapas nahi aayega — dobara join karna ho to link/invite chahiye hoga.\n"
+        "Jo groups/channels tumne khud banaye hain (creator ho), wo nahi chhutege — wo alag se delete karne padte hain.\n\n"
+        "Confirm karne ke liye button dabao. 👇"
+    )
+    try:
+        await query.message.edit_text(_text, parse_mode=enums.ParseMode.MARKDOWN, reply_markup=_kb)
+    except Exception:
+        await query.message.reply_text(_text, parse_mode=enums.ParseMode.MARKDOWN, reply_markup=_kb)
+
+
+async def _rc_leave_all(client, query):
+    """v129: pending list ke saare copyright wale channels/groups se exit karwao."""
+    uid = query.from_user.id
+    _ids = _RC_PENDING.pop(uid, None) or []
+    if not _ids:
+        try:
+            await query.answer("List khatam ho gayi — dobara /removecopyright chalao.", show_alert=True)
+        except Exception:
+            pass
+        return
+    userbot = await get_userbot(uid)
+    if userbot is None:
+        await query.message.reply_text("❌ Login required. Use /login first.")
+        return
+    try:
+        await query.answer("🚪 Copyright wale chhut rahe hain...")
+    except Exception:
+        pass
+    try:
+        await query.message.edit_text(
+            f"🚪 **{len(_ids)} copyright wale channels/groups se exit ho raha hai...**\nRuko, ye thoda time lega.",
+            parse_mode=enums.ParseMode.MARKDOWN)
+    except Exception:
+        pass
+    _ok = 0
+    _fail = []
+    for _cid in _ids:
+        try:
+            await userbot.leave_chat(_cid)
+            _ok += 1
+        except FloodWait as e:
+            try:
+                await asyncio.sleep(e.value + 1)
+            except Exception:
+                pass
+            try:
+                await userbot.leave_chat(_cid)
+                _ok += 1
+            except Exception as e2:
+                _fail.append((_cid, str(e2)[:80]))
+        except Exception as e:
+            _fail.append((_cid, str(e)[:80]))
+        # Har leave ke beech 1s gap — FloodWait se bachne ke liye.
+        await asyncio.sleep(1)
+    _lines = [f"🚪 **Exit ho gaya!**\n\n✅ Chhode: `{_ok}`\n❌ Fail: `{len(_fail)}`"]
+    if _fail:
+        _lines.append("\nFail hue (creator ho ya permission nahi):")
+        for _cid, _err in _fail[:20]:
+            _err = _err.replace("*", "").replace("_", "").replace("[", "").replace("]", "").replace("`", "")
+            _lines.append(f"• `{_cid}` — {_err}")
+        if len(_fail) > 20:
+            _lines.append(f"...aur {len(_fail) - 20} aur")
+    _text = "\n".join(_lines)
+    try:
+        await query.message.edit_text(_text, parse_mode=enums.ParseMode.MARKDOWN)
+    except Exception:
+        await query.message.reply_text(_text, parse_mode=enums.ParseMode.MARKDOWN)
+
+
+@app.on_message(filters.command("removecopyright") & filters.private)
+async def removecopyright_handler(client, message):
+    """v129: /removecopyright — ID par kitne channel aur kitne group par
+    copyright aaya hai, wo bataye (count + list), phir 1 click me saare
+    copyright wale channel/group se remove (leave) ho jayein. /groups
+    hata diya gaya hai — sirf ye command hai. Bot ke apne log group,
+    backup channel, auto-dest (Saved) aur tumhare khud ke banaye (creator)
+    chats ko list se bahar rakha gaya hai."""
+    uid = message.chat.id
+    if not await _has_joined(uid, force=True):
+        await _send_join_wall(message)
+        return
+    if not _is_allowed(uid):
+        await message.reply_text("⛔ Access denied.")
+        return
+    userbot = await get_userbot(uid)
+    if userbot is None:
+        await message.reply_text("❌ Login required. Use /login first.")
+        return
+    # Protected chats — inhe list se bahar rakho, warna bot ka kaam ruk jayega.
+    _protected = set()
+    if BACKUP_CHAT_ID:
+        try:
+            _protected.add(int(BACKUP_CHAT_ID))
+        except Exception:
+            pass
+    if LOG_GROUP_ID:
+        try:
+            _protected.add(int(LOG_GROUP_ID))
+        except Exception:
+            pass
+    try:
+        _ad = _load_json(AUTO_DEST_FILE, {})
+        _ent = _auto_dest_entry(_ad, uid)
+        for _key in ("channel", "group"):
+            _slot = _ent.get(_key) or {}
+            _cid = _slot.get("chat_id")
+            if _cid:
+                try:
+                    _protected.add(int(_cid))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    _chats = []  # (chat_id, title, type_value) — sirf copyright wale
+    _own = 0
+    try:
+        async for _dlg in userbot.get_dialogs():
+            _c = getattr(_dlg, "chat", None)
+            if _c is None:
+                continue
+            _t = getattr(_c, "type", None)
+            _tv = _t.value if _t is not None else ""
+            if _tv not in ("group", "supergroup", "channel"):
+                continue
+            _cid = getattr(_c, "id", None)
+            if _cid is None:
+                continue
+            try:
+                _cid = int(_cid)
+            except Exception:
+                continue
+            if _cid in _protected:
+                continue
+            # Khud ke banaye hue (creator) — leave nahi ho sakte, list se bahar.
+            if getattr(_c, "is_creator", False):
+                _own += 1
+                continue
+            if not _groups_is_copyright(_c):
+                continue
+            _title = getattr(_c, "title", None) or str(_cid)
+            _chats.append((_cid, _title, _tv))
+    except Exception as e:
+        await message.reply_text(f"❌ Groups nahi nikle: `{e}`")
+        return
+    if not _chats:
+        await message.reply_text(
+            "🔴 **Copyright wale (0):** koi nahi mila — Telegram ne kisi group/channel par copyright restriction nahi lagayi hai.",
+            parse_mode=enums.ParseMode.MARKDOWN)
+        return
+    _n_chan = sum(1 for c in _chats if c[2] == "channel")
+    _n_grp = len(_chats) - _n_chan
+    # List save karo — 1-click button isi ko use karega.
+    _RC_PENDING[uid] = [c[0] for c in _chats]
+    _lines = [
+        "🔴 **Copyright aaya hai:**\n",
+        f"📢 Channels: `{_n_chan}`",
+        f"👥 Groups: `{_n_grp}`",
+        f"📊 Total: `{len(_chats)}`\n",
+    ]
+    for _i, (_cid, _title, _tv) in enumerate(_chats, 1):
+        _label = "📢 Channel" if _tv == "channel" else "👥 Group"
+        _title = _title.replace("*", "").replace("_", "").replace("[", "").replace("]", "").replace("`", "")
+        _lines.append(f"{_i}. {_label} — {_title} (`{_cid}`)")
+    _lines.append("")
+    if _own:
+        _lines.append(f"ℹ️ Tumhare khud ke banaye hue {_own} group/channel list me nahi hain (creator ko leave nahi kar sakte).\n")
+    _lines.append("⚠️ **Note:** 'Copyright wala' matlab Telegram ne us group/channel par copyright restriction lagayi hai.")
+    _lines.append("1 click me saare copyright wale chhodne hain to button dabao. 👇")
+    _kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"🚪 Saare copyright wale chhodo ({len(_chats)})", callback_data="rc_leave")],
+        [InlineKeyboardButton("❌ Cancel", callback_data="rc_cancel")],
+    ])
+    _text = "\n".join(_lines)
+    if len(_text) <= 4000:
+        await message.reply_text(_text, parse_mode=enums.ParseMode.MARKDOWN, reply_markup=_kb)
+    else:
+        await _send_long_text(message, _text, parse_mode=enums.ParseMode.MARKDOWN)
+        await message.reply_text(
+            f"👆 Upar {len(_chats)} copyright wale hain (📢 {_n_chan} channels, 👥 {_n_grp} groups).\nButton dabao to saare ek saath chhutenge. 👇",
+            parse_mode=enums.ParseMode.MARKDOWN, reply_markup=_kb)
 
 
 @app.on_message(filters.command("clone") & filters.private)
@@ -7460,6 +7713,23 @@ async def settings_callbacks(client, query):
         # v123: dest choice — purana dest ya naya banao.
         await _resume_dest_choice(client, query, "old" if data == "dest_old" else "new")
         return
+    if data.startswith("rc_"):
+        # v129: /removecopyright — copyright wale chhodne ke buttons.
+        if data == "rc_leave":
+            await _rc_leave_prompt(client, query)
+        elif data == "rc_confirm":
+            await _rc_leave_all(client, query)
+        elif data == "rc_cancel":
+            _RC_PENDING.pop(uid, None)
+            try:
+                await query.answer("Cancelled.")
+            except Exception:
+                pass
+            try:
+                await query.message.edit_text("❌ Cancel kar diya — koi group nahi chhoda.")
+            except Exception:
+                pass
+        return
     if data.startswith("home_"):
         await _handle_home_callbacks(client, query, uid, data)
         return
@@ -7756,7 +8026,7 @@ async def sendall_media_handler(client, message):
         ["start", "batch", "cancel", "login", "logout", "settings",
          "allow", "unallow", "users", "paid", "plan", "help", "buy",
          "mkchannels", "mychannels", "sendall", "free", "makeadmin",
-         "addchannel", "sendallrange", "public", "clone", "check"]
+         "addchannel", "sendallrange", "public", "clone", "check", "removecopyright"]
     )
 )
 async def message_dispatcher(client, message):
@@ -8867,6 +9137,7 @@ async def main():
             BotCommand("help", "Usage guide"),
             BotCommand("cancel", "Chal raha task roko"),
             BotCommand("check", "Ek message check karo — video dikhta hai ya nahi"),
+            BotCommand("removecopyright", "Sirf copyright wale groups chhodo"),
         ])
         print("👉 Bot command menu set ho gaya", flush=True)
     except Exception as e:
@@ -8918,6 +9189,9 @@ async def main():
     print("👉 V124: /check DIAGNOSTIC — ek message link do, bot batayega use kya dikhta hai (media/text/khaali)", flush=True)
     print("👉 V125: /check RAW MEDIA — paid/locked video ka asal type dikhega (MessageMediaUnsupported = Stars lock)", flush=True)
     print("👉 V126: batch khud pehli NO MEDIA/TEXT fail par raw media type log karega ([RAW-MEDIA])", flush=True)
+    print("👉 V127: /groups — ID ke saare groups/channels dikhao, 1 click se sabse exit karo", flush=True)
+    print("👉 V128: /groups + /removecopyright — copyright wale groups dikhao, 1 click se sirf unhe chhodo", flush=True)
+    print("👉 V129: /groups hata diya — sirf /removecopyright: copyright count (channel/group) + 1 click remove", flush=True)
     if not OWNER_ID and SESSION_STRING:
         print("⚠️ OWNER_ID set nahi hai — owner userbot fallback BAND hai "
               "(strangers owner account par download na chala payen). Apni "
