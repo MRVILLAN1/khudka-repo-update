@@ -375,18 +375,9 @@ logging.getLogger("asyncio").setLevel(logging.ERROR)
 # isko lega ya skip karega. Isse pata chalega bot galat chat padh raha
 # hai ya message hi content-less aa raha hai. Saath me run_batch ab
 # shuru hote hi log me source ka naam/ID/type likhega.
-# v125 (2026-11-19, on v124): /check RAW MEDIA TYPE — user ne kaha
-# video hone par bhi /check nahi bata raha, code me 100% gadbad hai.
-# Recheck kiya (Pyrogram 2.0.106 source padh kar): get_messages aur
-# _info_from_msg sahi hain, par Message._parse me koi bhi media type
-# jo is version ko nahi pata (jaise paid/locked media — Stars) use
-# 'else: media = None' kar deta hai. Server purane Layer 158 wale
-# client ko paid media MessageMediaUnsupported bhejta hai, aur wo
-# _parse me media=None ho jata hai — isliye video hone par bhi
-# NO MEDIA/TEXT aata hai. /check ab raw API (channels.GetMessages)
-# se asal media type bhi dikhata hai: MessageMediaUnsupported mile to
-# saaf likhega ki ye PAID/LOCKED media hai aur bot bina unlock kiye
-# download nahi kar sakta.
+# v125: /check raw media type diagnostic. MessageMediaUnsupported ka
+# matlab sirf itna hai ki current Pyrogram parser is media type ko support
+# nahi karta; isse Stars/paid lock infer nahi karna chahiye.
 # v126 (2026-11-20, on v125): /check chalane ki zaroorat nahi — batch
 # khud pehli NO MEDIA/TEXT fail par raw media type log me likhega
 # ([RAW-MEDIA] msg X: raw media type = ...). User ne bataya video
@@ -423,7 +414,12 @@ logging.getLogger("asyncio").setLevel(logging.ERROR)
 # ho jayein. Isliye handler sirf copyright wale collect karta hai,
 # count channel/group alag-alag dikhata hai, aur callbacks sirf
 # rc_leave/rc_confirm/rc_cancel hain (groups_ routing hata diya).
-VERSION = "v129"
+# v131 (2026-12-02): RAW TEXT/EMOJI EXTRACTION FIX. Pyrogram se text/caption
+# na mile to Raw API ka original message.message + entities check hota hai.
+# Raw custom-emoji entities raw SendMessage se forward hoti hain. Unsupported
+# media type ko Stars/paid lock assume nahi kiya jata; media unavailable ho to
+# sirf recovered text/caption send hota hai. Baaki bot behaviour preserve.
+VERSION = "v131"
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
 # nahi aana chahiye, jaise v51 se pehle tha. v90 ne pehli file ka prefetch
 # download silent kiya tha, par prefetch fail hone par upload_one ka
@@ -1234,9 +1230,38 @@ async def _fetch_chunk(user_client, src_chat, id_chunk):
 _RAW_MEDIA_CHECKED = set()
 
 
-async def _log_raw_media_once(user_client, src_chat, msg_id):
-    """Pehli NO MEDIA/TEXT fail par raw API se asal media type log karo.
-    Sirf ek baar per source — har file par API call nahi hoti."""
+async def _fetch_raw_message(user_client, src_chat, msg_id):
+    """Telegram Raw API se original message lao.
+
+    Pyrogram ka high-level parser naye media/entity types ko kabhi-kabhi
+    expose nahi karta. Raw object me original message text/caption aur
+    entities alag se mil sakte hain. Is function ka result sirf inspection
+    ke liye hai; unsupported media ko unlock/download nahi karta.
+    """
+    if user_client is None:
+        return None
+    from pyrogram import raw as _praw
+
+    peer = await user_client.resolve_peer(src_chat)
+    if isinstance(peer, _praw.types.InputPeerChannel):
+        rpc = _praw.functions.channels.GetMessages(
+            channel=peer,
+            id=[_praw.types.InputMessageID(id=int(msg_id))],
+        )
+    else:
+        rpc = _praw.functions.messages.GetMessages(
+            id=[_praw.types.InputMessageID(id=int(msg_id))],
+        )
+    result = await user_client.invoke(rpc)
+    messages = getattr(result, "messages", None) or []
+    for raw_message in messages:
+        if getattr(raw_message, "id", None) == int(msg_id):
+            return raw_message
+    return messages[0] if messages else None
+
+
+async def _log_raw_media_once(user_client, src_chat, msg_id, raw_message=None):
+    """Pehli parse-failure par raw media type log karo; Stars ka andaza nahi lagao."""
     if user_client is None:
         return
     key = str(src_chat)
@@ -1244,27 +1269,56 @@ async def _log_raw_media_once(user_client, src_chat, msg_id):
         return
     _RAW_MEDIA_CHECKED.add(key)
     try:
-        from pyrogram import raw as _praw
-        _peer = await user_client.resolve_peer(src_chat)
-        if isinstance(_peer, _praw.types.InputPeerChannel):
-            _rpc = _praw.functions.channels.GetMessages(
-                channel=_peer, id=[_praw.types.InputMessageID(id=msg_id)])
-        else:
-            _rpc = _praw.functions.messages.GetMessages(
-                id=[_praw.types.InputMessageID(id=msg_id)])
-        _res = await user_client.invoke(_rpc)
-        _rms = getattr(_res, "messages", []) or []
-        if _rms:
-            _rm = _rms[0]
-            _rm_media = getattr(_rm, "media", None)
-            _rm_type = type(_rm_media).__name__ if _rm_media is not None else "None"
-            print(f"[RAW-MEDIA] msg {msg_id}: raw media type = {_rm_type}", flush=True)
-            if _rm_type == "MessageMediaUnsupported":
-                print("[RAW-MEDIA] Ye PAID/LOCKED media hai (ya naya type) — is purane Pyrogram (Layer 158) ko nahi dikhta. Telegram me is par Stars wala lock dikhega.", flush=True)
-        else:
-            print(f"[RAW-MEDIA] msg {msg_id}: raw message hi nahi mila", flush=True)
-    except Exception as _e:
-        print(f"[RAW-MEDIA] msg {msg_id}: raw check fail: {_e}", flush=True)
+        if raw_message is None:
+            raw_message = await _fetch_raw_message(user_client, src_chat, msg_id)
+        if raw_message is None:
+            print(f"[RAW-MEDIA] msg {msg_id}: raw message nahi mila", flush=True)
+            return
+        raw_media = getattr(raw_message, "media", None)
+        raw_type = type(raw_media).__name__ if raw_media is not None else "None"
+        raw_text = getattr(raw_message, "message", None) or ""
+        raw_entities = getattr(raw_message, "entities", None) or []
+        print(
+            f"[RAW-MEDIA] msg {msg_id}: type={raw_type}, "
+            f"raw_text_chars={len(raw_text)}, raw_entities={len(raw_entities)}",
+            flush=True,
+        )
+        if raw_type == "MessageMediaUnsupported":
+            print(
+                "[RAW-MEDIA] Pyrogram is media type ko parse nahi kar pa raha. "
+                "Sirf is type se paid/Stars lock confirm nahi hota.",
+                flush=True,
+            )
+    except Exception as exc:
+        print(f"[RAW-MEDIA] msg {msg_id}: raw check fail: {exc}", flush=True)
+
+
+def _info_from_raw_message(raw_message, target_msg, msg_id):
+    """Raw Telegram message ka text/caption + original entities fallback."""
+    if raw_message is None:
+        return None
+    raw_text = getattr(raw_message, "message", None) or ""
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return None
+    raw_entities = getattr(raw_message, "entities", None) or []
+    raw_media = getattr(raw_message, "media", None)
+    raw_media_type = type(raw_media).__name__ if raw_media is not None else "None"
+    print(
+        f"[BATCH RAW TEXT] msg {msg_id}: raw text found "
+        f"({len(raw_text)} chars, {len(raw_entities)} entities, media={raw_media_type})",
+        flush=True,
+    )
+    return {
+        "kind": "text",
+        "text": raw_text,
+        "entities": [],
+        "raw_entities": list(raw_entities),
+        "raw_media_type": raw_media_type,
+        "media_unsupported": raw_media_type == "MessageMediaUnsupported",
+        "msg_id": msg_id,
+        "target_msg": target_msg,
+        "delivered_fast": True,
+    }
 
 
 async def fetch_one(user_client, src_chat, msg_id, preloaded=None):
@@ -1321,25 +1375,66 @@ async def fetch_one(user_client, src_chat, msg_id, preloaded=None):
             return None
     _info = _info_from_msg(target_msg, msg_id)
     if _info is None:
-        # v126: NO MEDIA/TEXT — pehli baar raw media type log me likho
-        await _log_raw_media_once(user_client, src_chat, msg_id)
+        # High-level Pyrogram parser se text/caption na mile to Raw API se
+        # asli message.message + entities check karo. Ye unsupported media
+        # ko unlock nahi karta; sirf uska text/caption recover kar sakta hai.
+        _raw_message = None
+        try:
+            _raw_message = await _fetch_raw_message(user_client, src_chat, msg_id)
+            _raw_info = _info_from_raw_message(_raw_message, target_msg, msg_id)
+            if _raw_info is not None:
+                await _log_raw_media_once(
+                    user_client, src_chat, msg_id, raw_message=_raw_message)
+                return _raw_info
+        except Exception as _raw_error:
+            print(f"[RAW TEXT] msg {msg_id}: fallback failed: {_raw_error}", flush=True)
+        print(f"[BATCH FAIL] msg {msg_id}: NO MEDIA/TEXT after Pyrogram + Raw API", flush=True)
+        await _log_raw_media_once(
+            user_client, src_chat, msg_id, raw_message=_raw_message)
     return _info
 
 
 def _info_from_msg(target_msg, msg_id):
-    """Fetch ho chuke message se delivery info dict banao."""
-    # Metadata nikalo (fetch already successful)
+    """Fetch ho chuke message se delivery info dict banao.
+
+    v131 TEXT-ENTITY FIX:
+    - Pyrogram me text aur caption alag properties hain; fallback dono check karta hai.
+    - Unicode/emojified text ko normalize ya strip nahi karte.
+    - Original entities (bold/italic/links/custom emoji) ko destination tak bhejne
+      ke liye info me preserve karte hain.
+    """
+    # Metadata nikalo (fetch already successful). Kuch message types me Pyrogram
+    # text ke bajay caption expose karta hai, isliye dono fields check karo.
     if not target_msg.media:
-        if target_msg.text:
-            return {"kind": "text", "text": target_msg.text, "msg_id": msg_id,
-                    "target_msg": target_msg,  # v98: topic filter ke liye
+        _text = getattr(target_msg, "text", None) or getattr(target_msg, "caption", None) or ""
+        _entities = (getattr(target_msg, "entities", None)
+                     or getattr(target_msg, "caption_entities", None) or [])
+        if isinstance(_text, str) and _text.strip():
+            print(
+                f"[BATCH TEXT] msg {msg_id}: text found ({len(_text)} chars, "
+                f"{len(_entities)} entities)", flush=True)
+            return {"kind": "text", "text": _text, "entities": list(_entities),
+                    "msg_id": msg_id, "target_msg": target_msg,
                     "delivered_fast": True}
-        print(f"[BATCH FAIL] msg {msg_id}: NO MEDIA/TEXT (na media hai, na text hai)", flush=True)
+        print(
+            f"[BATCH FAIL] msg {msg_id}: NO MEDIA/TEXT "
+            f"(text={bool(getattr(target_msg, 'text', None))}, "
+            f"caption={bool(getattr(target_msg, 'caption', None))}, "
+            f"entities={len(_entities)})", flush=True)
         return None
 
     kind = target_msg.media.value
     media_obj = getattr(target_msg, kind, None)
     file_id = getattr(media_obj, "file_id", None) if media_obj else None
+    # Unknown/unsupported parsed media ko downloadable file maan kar aage
+    # mat bhejo. fetch_one Raw API fallback se text/caption recover karega.
+    if kind in ("unsupported", "unknown") or media_obj is None:
+        print(
+            f"[BATCH PARSE] msg {msg_id}: media kind={kind}, "
+            "usable Pyrogram media object nahi mila; Raw API fallback hoga.",
+            flush=True,
+        )
+        return None
     file_size = getattr(media_obj, "file_size", 0) or 0
     if file_size > 2097152000:
         return {"kind": "too_big", "msg_id": msg_id,
@@ -2427,42 +2522,66 @@ async def upload_one(client, userbot, uid, dest_chat, topic_id, status_msg, info
         if info.get("tmpdir"):
             shutil.rmtree(info["tmpdir"], ignore_errors=True)
 
-    async def _to_group_text(text):
+    async def _send_raw_text(target_chat, text, entities, reply_to_top_id=None):
+        """Raw Telegram entities (including custom emoji) ke saath text bhejo."""
+        from pyrogram import raw
+        import random as _rand
+        peer = await client.resolve_peer(target_chat)
+        kwargs = {
+            "peer": peer,
+            "message": text,
+            "random_id": _rand.randint(1, 2**63 - 1),
+            "entities": entities or None,
+        }
+        if reply_to_top_id:
+            kwargs["top_msg_id"] = int(reply_to_top_id)
+        result = await client.invoke(raw.functions.messages.SendMessage(**kwargs))
+        # Kuch update variants message ID expose nahi karte. -1 ka matlab
+        # request accepted, ID unavailable; ise failure samajhkar duplicate
+        # fallback send nahi karna chahiye.
+        return _updates_msg_id(result) or -1
+
+    async def _to_group_text(text, source_entities=None, raw_entities=False):
         if not group_id:
             return
         try:
-            if topic_id:
+            if raw_entities and source_entities:
+                await _send_raw_text(group_id, text, source_entities,
+                                     reply_to_top_id=topic_id)
+            elif topic_id:
                 peer = await client.resolve_peer(group_id)
                 from pyrogram import raw
                 import random as _rand
-                # Bold entity lagao (text me <b> tags hain, unko hatake entity banao)
+                # HTML bold ko raw Telegram entity me badlo.
                 entities = None
                 plain = text
                 if text.startswith("<b>") and text.endswith("</b>") and len(text) > 7:
                     plain = text[3:-4]
-                    # HTML entities decode karo (length sahi ho)
                     import html as _html
-                    plain_decoded = _html.unescape(plain)
-                    # v46 FIX: entity length UTF-16 code units me
-                    _u16 = len(plain_decoded.encode("utf-16-le")) // 2
-                    entities = [raw.types.MessageEntityBold(
-                        offset=0, length=_u16)]
-                    plain = plain_decoded
+                    plain = _html.unescape(plain)
+                    _u16 = len(plain.encode("utf-16-le")) // 2
+                    entities = [raw.types.MessageEntityBold(offset=0, length=_u16)]
                 try:
                     await client.invoke(raw.functions.messages.SendMessage(
                         peer=peer, message=plain,
                         random_id=_rand.randint(1, 2**63 - 1),
                         top_msg_id=topic_id, entities=entities))
                 except Exception:
-                    # v46 FIX: entity send fail ho to plain text dobara bhejo,
-                    # taaki group copy ruk na jaye
                     await client.invoke(raw.functions.messages.SendMessage(
                         peer=peer, message=plain,
                         random_id=_rand.randint(1, 2**63 - 1),
                         top_msg_id=topic_id, entities=None))
             else:
-                await client.send_message(
-                    group_id, text, parse_mode=enums.ParseMode.HTML)
+                if source_entities:
+                    try:
+                        await client.send_message(
+                            group_id, text, entities=source_entities, parse_mode=None)
+                    except Exception:
+                        await client.send_message(
+                            group_id, text, parse_mode=enums.ParseMode.HTML)
+                else:
+                    await client.send_message(
+                        group_id, text, parse_mode=enums.ParseMode.HTML)
         except Exception as e:
             print(f"Group text send failed: {e}", flush=True)
 
@@ -2471,13 +2590,65 @@ async def upload_one(client, userbot, uid, dest_chat, topic_id, status_msg, info
         cap = _make_cap(info.get("file_name", "file"))
 
         if kind == "text":
-            bold_text = _bold_text(apply_text_rules(info["text"], s))
-            _sent_txt = await client.send_message(
-                dest_chat, bold_text, parse_mode=enums.ParseMode.HTML)
-            await _to_group_text(bold_text)
+            _original_text = info.get("text") or ""
+            _processed_text = apply_text_rules(_original_text, s)
+            _source_entities = info.get("entities") or []
+            _raw_entities = info.get("raw_entities") or []
+            _sent_txt_id = None
+
+            # Raw fallback entities ko raw SendMessage se bhejo. Isse custom
+            # emoji entities (document_id), formatting aur links preserve hote hain.
+            # Remove/replace rules text badal dein to entity offsets invalid honge.
+            if _raw_entities and _processed_text == _original_text:
+                try:
+                    _sent_txt_id = await _send_raw_text(
+                        dest_chat, _processed_text, _raw_entities)
+                    if not _sent_txt_id:
+                        raise RuntimeError("Telegram raw send request fail hua")
+                    await _to_group_text(
+                        _processed_text, _raw_entities, raw_entities=True)
+                except Exception as _raw_send_error:
+                    print(
+                        f"[TEXT RAW ENTITY] msg {info.get('msg_id')}: "
+                        f"raw entity send failed, plain fallback: {_raw_send_error}",
+                        flush=True)
+                    _sent_txt = await client.send_message(
+                        dest_chat, _processed_text, parse_mode=None)
+                    _sent_txt_id = _sent_txt.id
+                    await _to_group_text(_processed_text)
+            elif _source_entities and _processed_text == _original_text:
+                try:
+                    _sent_txt = await client.send_message(
+                        dest_chat, _processed_text,
+                        entities=_source_entities, parse_mode=None)
+                    _sent_txt_id = _sent_txt.id
+                    await _to_group_text(_processed_text, _source_entities)
+                except Exception as _entity_err:
+                    print(
+                        f"[TEXT ENTITY] msg {info.get('msg_id')}: entity send "
+                        f"failed, plain fallback: {_entity_err}", flush=True)
+                    _sent_txt = await client.send_message(
+                        dest_chat, _bold_text(_processed_text),
+                        parse_mode=enums.ParseMode.HTML)
+                    _sent_txt_id = _sent_txt.id
+                    await _to_group_text(_bold_text(_processed_text))
+            else:
+                # Rules lagne par original entities ke offsets match nahi karenge.
+                bold_text = _bold_text(_processed_text)
+                _sent_txt = await client.send_message(
+                    dest_chat, bold_text, parse_mode=enums.ParseMode.HTML)
+                _sent_txt_id = _sent_txt.id
+                await _to_group_text(bold_text)
+
+            if info.get("media_unsupported"):
+                print(
+                    f"[BATCH NOTE] msg {info.get('msg_id')}: unsupported media "
+                    "attach tha; sirf uska text/caption copy hua, media nahi.",
+                    flush=True)
             info["delivered_fast"] = True
-            if info.get("pinned") and _dest_is_channel and _sent_txt:
-                if await _pin_delivered(userbot, client, dest_chat, _sent_txt.id):
+            if (info.get("pinned") and _dest_is_channel
+                    and isinstance(_sent_txt_id, int) and _sent_txt_id > 0):
+                if await _pin_delivered(userbot, client, dest_chat, _sent_txt_id):
                     info["pinned_done"] = True
             return True
         if kind == "too_big":
@@ -6536,7 +6707,7 @@ async def help_handler(client, message):
         "• v122 — Fail fix: khaali message par card nahi banega (fetch pehle), rate limit ka load kam.\n"
         "• v123 — /batch hata diya: batch ab sirf Start Forwarding se (button); pehle se auto channel/group ho to poochhega — purana wala ya naya banao (source ke naam se).\n"
         "• v124 — /check diagnostic: ek message ka link do, bot batayega usme use kya dikhta hai (video/photo/text/khaali) + batch shuru hote hi log me source ka naam aayega.\n"
-        "• v125 — /check ab RAW media type bhi dikhata hai: paid/locked video (Stars) MessageMediaUnsupported aayega, to saaf pata chalega bot use kyun nahi dekh sakta.\n"
+        "• v125 — /check raw media type dikhata hai; unsupported type ko paid/Stars lock nahi maana jayega.\n"
         "• v126 — batch khud pehli NO MEDIA/TEXT fail par raw media type log me likhega ([RAW-MEDIA]), /check chalane ki zaroorat nahi.\n"
         "• v127 — /groups: ID ke saare groups/channels dikhao, 1 click (confirm ke saath) se sabse exit karo; bot ke log/backup/auto-dest safe rahenge.\n"
         "• v128 — /groups ab copyright wale alag dikhata hai (Telegram ki restriction me 'copyright' ho to) — 1 click se SIRF copyright wale chhodo, ya sabhi; khud ke banaye hue list me nahi aate. /removecopyright command bhi hai — sirf copyright wale dikhata/chhodta hai.\n"
@@ -6620,11 +6791,8 @@ async def batch_start_handler(client, message):
 
 @app.on_message(filters.command("check") & filters.private)
 async def check_handler(client, message):
-    """v125: /check — ek message ka link do, bot batayega use kya dikhta hai.
-    Batch me NO MEDIA/TEXT fail ho raha ho to pehle /check se dekho.
-    v125: RAW media type bhi dikhata hai — paid/locked video purane
-    Pyrogram (Layer 158) ko MessageMediaUnsupported dikhta hai, isliye
-    bot use dekh nahi pata."""
+    """Ek message ka parsed + raw diagnostic dikhata hai.
+    Unsupported raw media type apne aap Stars/paid lock prove nahi karta."""
     uid = message.chat.id
     if not await _has_joined(uid, force=True):
         await _send_join_wall(message)
@@ -6678,29 +6846,22 @@ async def check_handler(client, message):
     has_cap = bool(getattr(m, "caption", None))
     is_empty = bool(getattr(m, "empty", False))
     is_service = getattr(m, "service", None) is not None
-    # v125: RAW media type — server ne asal me kya bheja. Paid/locked
-    # video (Stars) purane Pyrogram ko MessageMediaUnsupported dikhta hai;
-    # _parse use media=None kar deta hai, isliye NO MEDIA/TEXT aata hai.
+    # Raw diagnostic: original raw media type + message text/entities.
     raw_media = "—"
+    raw_text = ""
+    raw_entities_count = 0
     raw_err = None
     try:
-        from pyrogram import raw as _praw
-        _peer = await fetch_client.resolve_peer(chat_id)
-        if isinstance(_peer, _praw.types.InputPeerChannel):
-            _rpc = _praw.functions.channels.GetMessages(
-                channel=_peer, id=[_praw.types.InputMessageID(id=preset)])
-        else:
-            _rpc = _praw.functions.messages.GetMessages(
-                id=[_praw.types.InputMessageID(id=preset)])
-        _res = await fetch_client.invoke(_rpc)
-        _rms = getattr(_res, "messages", []) or []
-        if _rms:
-            _rm = _rms[0]
+        _rm = await _fetch_raw_message(fetch_client, chat_id, preset)
+        if _rm is not None:
             _rm_media = getattr(_rm, "media", None)
             raw_media = type(_rm_media).__name__ if _rm_media is not None else "None (koi media nahi)"
+            raw_text = getattr(_rm, "message", None) or ""
+            raw_entities_count = len(getattr(_rm, "entities", None) or [])
     except Exception as _re:
         raw_err = str(_re)[:150].replace("*", "").replace("_", "").replace("[", "").replace("]", "").replace("`", "")
-    would_take = bool(media) or has_text
+    has_raw_text = bool(raw_text.strip())
+    would_take = bool(media) or has_text or has_cap or has_raw_text
     verdict = ("✅ Batch isko lega" if would_take
                else "❌ Batch isko SKIP karega (NO MEDIA/TEXT)")
     _reply = (
@@ -6713,16 +6874,22 @@ async def check_handler(client, message):
         f"**Media:** {media_s}\n"
         f"**Text hai:** {'haan' if has_text else 'nahi'}\n"
         f"**Caption hai:** {'haan' if has_cap else 'nahi'}\n"
+        f"**Raw text/caption:** {'haan' if has_raw_text else 'nahi'} "
+        f"({len(raw_text)} chars, {raw_entities_count} entities)\n"
         f"**Raw media type:** {raw_media}\n\n"
         f"{verdict}"
     )
     if raw_media == "MessageMediaUnsupported":
-        _reply += (
-            "\n\n⚠️ **Ye video PAID/LOCKED media hai** (ya aisa naya type jo is "
-            "purane Pyrogram ko nahi dikhta). Telegram me kholo to is par "
-            "Stars wala lock dikhega. Bot ise bina unlock kiye download nahi "
-            "kar sakta."
-        )
+        if has_raw_text:
+            _reply += (
+                "\n\n⚠️ Raw API me unsupported media ke saath text/caption bhi mila. "
+                "Batch text/caption copy kar sakta hai, lekin media file copy nahi hogi."
+            )
+        else:
+            _reply += (
+                "\n\n⚠️ Telegram ne aisa media type diya jise is Pyrogram version ka "
+                "parser support nahi karta. Sirf is type se paid/Stars lock confirm nahi hota."
+            )
     if raw_err:
         _reply += f"\n\n(Raw check me error: `{raw_err}`)"
     await message.reply_text(_reply, parse_mode=enums.ParseMode.MARKDOWN)
@@ -9187,11 +9354,12 @@ async def main():
     print("👉 V122: FAIL FIX — khaali message par card nahi banega, fetch pehle", flush=True)
     print("👉 V123: /batch HATA — batch sirf Start Forwarding se; pehle se auto dest ho to purana/naya poochhega", flush=True)
     print("👉 V124: /check DIAGNOSTIC — ek message link do, bot batayega use kya dikhta hai (media/text/khaali)", flush=True)
-    print("👉 V125: /check RAW MEDIA — paid/locked video ka asal type dikhega (MessageMediaUnsupported = Stars lock)", flush=True)
+    print("👉 V125: /check raw media diagnostic — unsupported type ka matlab Stars lock confirm nahi hota", flush=True)
     print("👉 V126: batch khud pehli NO MEDIA/TEXT fail par raw media type log karega ([RAW-MEDIA])", flush=True)
     print("👉 V127: /groups — ID ke saare groups/channels dikhao, 1 click se sabse exit karo", flush=True)
     print("👉 V128: /groups + /removecopyright — copyright wale groups dikhao, 1 click se sirf unhe chhodo", flush=True)
     print("👉 V129: /groups hata diya — sirf /removecopyright: copyright count (channel/group) + 1 click remove", flush=True)
+    print("👉 V131: RAW TEXT FIX — Pyrogram parse fallback + original Telegram entities/custom emoji", flush=True)
     if not OWNER_ID and SESSION_STRING:
         print("⚠️ OWNER_ID set nahi hai — owner userbot fallback BAND hai "
               "(strangers owner account par download na chala payen). Apni "
