@@ -56,6 +56,12 @@ logger = logging.getLogger("VILLAN_BOT")
 # ka shor band karo — session reconnect ki INFO lines abhi bhi dikhengi.
 logging.getLogger("pyrogram.connection.transport.tcp.tcp").setLevel(logging.WARNING)
 logging.getLogger("asyncio").setLevel(logging.ERROR)
+# FIX 2026-12-02: FloodWait par session logger har request par
+# "Waiting for X seconds" (WARNING) chhapta hai — bade batch ke log
+# inhi lines se bhar jate hain. Wait Telegram ki limit hai, wo
+# background me hoti rahegi; bas uska shor band kar rahe hain.
+# Asli session errors (ERROR level) abhi bhi dikhenge.
+logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 
 # Code version - startup logs me dikhega taaki pata chale kaunsa code deploy hai
 # v94 NET-RESILIENCE (2026-11-10, on v93 — baaki sab v93 jaisa hi):
@@ -861,6 +867,7 @@ async def get_userbot(uid):
         except Exception as e:
             print(f"userbot start failed for {uid}: {e}", flush=True)
             return None
+        _install_fast_upload(c)
         USER_CLIENTS[uid] = c
         return c
     # Owner fallback: sirf ASLI owner ke liye. Pehle OWNER_ID set na hone
@@ -1693,28 +1700,171 @@ def _evict_media_sessions(user_client, dc_id=None):
             pass
 
 
+
+# --- FAST PARALLEL UPLOAD (FIX 2026-12-02) ---
+# Kurigram ka save_file badi file ko 4 workers se upload karta hai,
+# par saare workers EK hi media session (connection) par chalte hain —
+# speed usi ek connection ki limit par ruk jati hai. Ye wrapper badi
+# files (>10MB) ko 3 alag media sessions se parallel parts me upload
+# karta hai (jaise multi download hota hai). FloodWait aaye to worker
+# usi part ko wait karke retry karta hai — file fail nahi hoti.
+# UPLOAD_WORKERS env se 1..4 badla ja sakta hai (default 3); kabhi
+# FloodWait zyada aaye to Koyeb env me UPLOAD_WORKERS=2 kar dena,
+# code badalne ki zaroorat nahi. 1 = stock save_file (koi badlav nahi).
+UPLOAD_WORKERS = max(1, min(4, int(os.environ.get("UPLOAD_WORKERS", "3"))))
+_UPLOAD_PART_SIZE = 512 * 1024  # SaveBigFilePart ki part size (Kurigram jaisi)
+
+
+async def _parallel_save_file(client, orig_save_file, path, file_id=None,
+                              file_part=0, progress=None, progress_args=()):
+    """Badi file ko kai media sessions se parallel upload karke
+    InputFileBig wapas do. Chhoti file / retry-part / stream ke liye
+    seedha stock save_file."""
+    import inspect as _inspect
+    from pyrogram import raw as _raw
+    if file_id is not None or not isinstance(path, (str, os.PathLike)):
+        return await orig_save_file(path, file_id=file_id,
+                                    file_part=file_part,
+                                    progress=progress,
+                                    progress_args=progress_args)
+    try:
+        file_size = os.path.getsize(path)
+    except Exception:
+        return await orig_save_file(path, file_id=file_id,
+                                    file_part=file_part,
+                                    progress=progress,
+                                    progress_args=progress_args)
+    if file_size <= 10 * 1024 * 1024:
+        return await orig_save_file(path, file_id=file_id,
+                                    file_part=file_part,
+                                    progress=progress,
+                                    progress_args=progress_args)
+    total_parts = (file_size + _UPLOAD_PART_SIZE - 1) // _UPLOAD_PART_SIZE
+    big_file_id = client.rnd_id()
+    dc_id = await client.storage.dc_id()
+    sessions = []
+    try:
+        sessions.append(await client.get_session(dc_id, is_media=True))
+        for _ in range(UPLOAD_WORKERS - 1):
+            try:
+                sessions.append(await client.get_session(
+                    dc_id, is_media=True, temporary=True))
+            except Exception:
+                break
+        queue = asyncio.Queue()
+        for i in range(total_parts):
+            queue.put_nowait(i)
+        done_bytes = [0]
+        failures = []
+        prog_lock = asyncio.Lock()
+
+        async def _call_progress():
+            if progress is None:
+                return
+            async with prog_lock:
+                try:
+                    if _inspect.iscoroutinefunction(progress):
+                        await progress(done_bytes[0], file_size,
+                                       *progress_args)
+                    else:
+                        progress(done_bytes[0], file_size, *progress_args)
+                except Exception:
+                    pass
+
+        async def _worker(sess):
+            fp = open(path, "rb")
+            try:
+                while True:
+                    try:
+                        part = queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        return
+                    fp.seek(part * _UPLOAD_PART_SIZE)
+                    data = fp.read(_UPLOAD_PART_SIZE)
+                    tries = 0
+                    while True:
+                        try:
+                            await sess.invoke(
+                                _raw.functions.upload.SaveBigFilePart(
+                                    file_id=big_file_id, file_part=part,
+                                    file_total_parts=total_parts,
+                                    bytes=data))
+                            break
+                        except FloodWait as e:
+                            tries += 1
+                            if tries > 6:
+                                raise
+                            _w = min(int(getattr(e, "value", 5)) + 1, 40)
+                            print(f"[UPLOAD] FloodWait {_w}s — part {part} "
+                                  f"wait karke retry (file fail nahi hogi)",
+                                  flush=True)
+                            await asyncio.sleep(_w)
+                        except Exception:
+                            tries += 1
+                            if tries > 3:
+                                raise
+                            await asyncio.sleep(2)
+                    done_bytes[0] += len(data)
+                    await _call_progress()
+            except Exception as e:
+                failures.append(e)
+            finally:
+                fp.close()
+
+        print(f"[UPLOAD] Parallel upload start: {file_size} bytes, "
+              f"{total_parts} parts, {len(sessions)} sessions", flush=True)
+        await asyncio.gather(*[_worker(s) for s in sessions])
+        if failures:
+            raise failures[0]
+        return _raw.types.InputFileBig(
+            id=big_file_id, parts=total_parts,
+            name=os.path.basename(str(path)))
+    finally:
+        # Pehla session Kurigram ki apni cache wala hai — use band
+        # mat karo. Baaki temporary sessions kaam khatam, band kar do.
+        for s in sessions[1:]:
+            try:
+                await s.stop()
+            except Exception:
+                pass
+
+
+def _install_fast_upload(client):
+    """Client ke save_file ko parallel-upload wale se badlo. Sirf badi
+    files par asar padega; chhoti files stock tareeke se hi jayengi."""
+    if client is None or UPLOAD_WORKERS <= 1:
+        return
+    if getattr(client, "_fast_upload_installed", False):
+        return
+    orig = client.save_file
+
+    async def _save_file_shim(path, file_id=None, file_part=0,
+                              progress=None, progress_args=()):
+        return await _parallel_save_file(
+            client, orig, path, file_id=file_id, file_part=file_part,
+            progress=progress, progress_args=progress_args)
+
+    client.save_file = _save_file_shim
+    client._fast_upload_installed = True
+
+
 async def _get_media_session(user_client, dc_id):
     """Is client+DC ka (cached) media session lao — pehli baar banega."""
-    from pyrogram import raw as _raw
-    from pyrogram.session import Auth, Session
+    # FIX 2026-12-02 (Kurigram): pehle Session/Auth haath se bante the,
+    # par Kurigram me unke constructor badal gaye hain (ab server_address
+    # aur port bhi chahiye) — isliye multi download har file par crash
+    # ho raha tha ("Session/Auth.__init__() missing arguments") aur har
+    # file classic fallback par gir rahi thi. Kurigram ke
+    # Client.get_session() wahi kaam andar se sahi tareeke se kar deta
+    # hai (auth key + export/import + session start). temporary=True
+    # isliye, taaki Kurigram apni cache me na rakhe — cache sirf hamari
+    # _MEDIA_SESSION_CACHE rahegi, warna evict kiya hua (stopped)
+    # session Kurigram ki cache se wapas aa jayega.
     key = (id(user_client), dc_id)
     cached = _MEDIA_SESSION_CACHE.get(key)
     if cached is not None:
         return cached
-    main_dc = await user_client.storage.dc_id()
-    test_mode = await user_client.storage.test_mode()
-    if dc_id != main_dc:
-        auth_key = await Auth(user_client, dc_id, test_mode).create()
-    else:
-        auth_key = await user_client.storage.auth_key()
-    session = Session(user_client, dc_id, auth_key, test_mode, is_media=True)
-    await session.start()
-    if dc_id != main_dc:
-        exported = await user_client.invoke(
-            _raw.functions.auth.ExportAuthorization(dc_id=dc_id))
-        await session.invoke(
-            _raw.functions.auth.ImportAuthorization(
-                id=exported.id, bytes=exported.bytes))
+    session = await user_client.get_session(dc_id, is_media=True, temporary=True)
     _MEDIA_SESSION_CACHE[key] = session
     return session
 
@@ -2281,7 +2431,7 @@ async def _raw_send_to_topic(client, peer, topic_id, kind, file_id=None,
             message=cap_text,
             entities=cap_entities,
             random_id=_rand.randint(1, 2**63 - 1),
-            top_msg_id=topic_id,
+            reply_to=raw.types.InputReplyToMessage(reply_to_msg_id=int(topic_id), top_msg_id=int(topic_id)),
         ))
         # v95: bheje gaye message ki id wapas do (pin copy ke liye).
         # Callers sirf truthiness check karte hain, isliye id (int) bhi
@@ -2582,7 +2732,11 @@ async def upload_one(client, userbot, uid, dest_chat, topic_id, status_msg, info
             "entities": entities or None,
         }
         if reply_to_top_id:
-            kwargs["top_msg_id"] = int(reply_to_top_id)
+            # FIX 2026-12-02 (Kurigram): SendMessage me top_msg_id
+            # hata diya gaya hai; topic ab reply_to se lagta hai.
+            kwargs["reply_to"] = raw.types.InputReplyToMessage(
+                reply_to_msg_id=int(reply_to_top_id),
+                top_msg_id=int(reply_to_top_id))
         result = await client.invoke(raw.functions.messages.SendMessage(**kwargs))
         # Kuch update variants message ID expose nahi karte. -1 ka matlab
         # request accepted, ID unavailable; ise failure samajhkar duplicate
@@ -2613,12 +2767,12 @@ async def upload_one(client, userbot, uid, dest_chat, topic_id, status_msg, info
                     await client.invoke(raw.functions.messages.SendMessage(
                         peer=peer, message=plain,
                         random_id=_rand.randint(1, 2**63 - 1),
-                        top_msg_id=topic_id, entities=entities))
+                        reply_to=raw.types.InputReplyToMessage(reply_to_msg_id=int(topic_id), top_msg_id=int(topic_id)), entities=entities))
                 except Exception:
                     await client.invoke(raw.functions.messages.SendMessage(
                         peer=peer, message=plain,
                         random_id=_rand.randint(1, 2**63 - 1),
-                        top_msg_id=topic_id, entities=None))
+                        reply_to=raw.types.InputReplyToMessage(reply_to_msg_id=int(topic_id), top_msg_id=int(topic_id)), entities=None))
             else:
                 if source_entities:
                     try:
@@ -4012,7 +4166,7 @@ async def _clone_send_text(userbot, dest_peer, topic_id, text):
     try:
         _res = await userbot.invoke(raw.functions.messages.SendMessage(
             peer=dest_peer, message=text,
-            random_id=_rand.randint(1, 2**63 - 1), top_msg_id=topic_id))
+            random_id=_rand.randint(1, 2**63 - 1), reply_to=raw.types.InputReplyToMessage(reply_to_msg_id=int(topic_id), top_msg_id=int(topic_id))))
         # v95: id wapas do (pin copy ke liye); na mile to pehle jaisa True.
         _mid = _updates_msg_id(_res)
         return _mid if _mid else True
@@ -9322,6 +9476,8 @@ async def main():
 
     print("🚀 Starting Bot Client...", flush=True)
     await app.start()
+    _install_fast_upload(app)
+    _install_fast_upload(user)
     asyncio.create_task(_telegram_watchdog())
 
     me = await app.get_me()
