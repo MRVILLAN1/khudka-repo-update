@@ -9440,7 +9440,9 @@ async def main():
 
 
 if __name__ == "__main__":
-    # NOTE: asyncio.run() NAYA loop banata hai, jabki Client ne upar wala
-    # loop capture kar rakha hai. app.run() current (wahi) loop use karta
-    # hai, tabhi handlers aur updates sahi chalenge.
-    app.run(main())
+    # FIX 2026-12-02 (Kurigram): Kurigram ka Client.run() coroutine
+    # argument nahi leta (Pyrogram 2.0.106 leta tha), isliye bot
+    # "Run.run() takes 1 positional argument" par crash ho raha tha.
+    # Upar banaya gaya _loop hi Client ne capture kiya hai, usi par
+    # main() chalao - purana app.run(main()) bilkul yahi karta tha.
+    _loop.run_until_complete(main())
