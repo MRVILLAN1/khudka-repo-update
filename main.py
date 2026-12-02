@@ -30,6 +30,15 @@ from pyrogram.errors import (
 import pyrogram.utils as _pyro_utils
 _pyro_utils.MIN_CHANNEL_ID = -100999999999999
 
+# --- FIX 2026-12-02 (MessageMediaUnsupported wale fails ke liye) ---
+# 1) requirements.txt me pyrogram ki jagah kurigram lagana hai (deploy
+#    steps alag se diye gaye hain). Kurigram naya Telegram layer use
+#    karta hai, isliye jo posts pehle "unsupported" aati thi wo ab
+#    normal video/document parse hongi, aur paid (Stars) posts
+#    message.paid_media me milengi. Session string wahi chalega.
+# 2) _info_from_msg me paid_media handling joda gaya hai — andar ki
+#    video/photo ko normal media ki tarah treat karta hai.
+
 # Pyrogram ka Client module-level par event loop capture kar leta hai,
 # isliye Client banane SE PEHLE ek current loop set karna zaroori hai.
 # (uvloop yahan crash karta hai, isliye default asyncio loop hi use karo)
@@ -1426,6 +1435,39 @@ def _info_from_msg(target_msg, msg_id):
     kind = target_msg.media.value
     media_obj = getattr(target_msg, kind, None)
     file_id = getattr(media_obj, "file_id", None) if media_obj else None
+    # FIX 2026-12-02 (paid media): Kurigram par paid posts message.paid_media
+    # me aate hain. Andar ki sabse achhi video (na mile to sabse badi photo)
+    # ko normal media ki tarah treat karo, taaki fast/slow path chal jayein.
+    _paid_flag = False
+    _paid_extra = {}
+    if kind == "paid_media":
+        _pm_items = list(getattr(getattr(target_msg, "paid_media", None), "media", None) or [])
+        _best = None
+        _best_kind = None
+        for _m in _pm_items:
+            _tname = type(_m).__name__
+            _mk = "video" if _tname == "Video" else ("photo" if _tname == "Photo" else None)
+            if _mk is None:
+                continue
+            if _best is None:
+                _best, _best_kind = _m, _mk
+            elif _mk == "video" and _best_kind == "photo":
+                _best, _best_kind = _m, _mk
+            elif _mk == _best_kind and (getattr(_m, "file_size", 0) or 0) > (getattr(_best, "file_size", 0) or 0):
+                _best = _m
+        if _best is None:
+            print(f"[BATCH PARSE] msg {msg_id}: paid_media me usable video/photo nahi mila.", flush=True)
+            return None
+        kind = _best_kind
+        media_obj = _best
+        file_id = getattr(_best, "file_id", None)
+        _paid_flag = True
+        if kind == "video":
+            _paid_extra = {"duration": getattr(_best, "duration", None),
+                           "width": getattr(_best, "width", None),
+                           "height": getattr(_best, "height", None)}
+        print(f"[PAID MEDIA] msg {msg_id}: paid_media se {kind} mila "
+              f"({getattr(_best, 'file_size', 0) or 0} bytes)", flush=True)
     # Unknown/unsupported parsed media ko downloadable file maan kar aage
     # mat bhejo. fetch_one Raw API fallback se text/caption recover karega.
     if kind in ("unsupported", "unknown") or media_obj is None:
@@ -1467,6 +1509,12 @@ def _info_from_msg(target_msg, msg_id):
         "thumb_path": None,
         "delivered_fast": False,  # run_batch pacing (FAST_GAP/SLOW_GAP) ke liye
     }
+    if _paid_flag:
+        # Slow path: paid-media message object se classic download fail
+        # ho sakta hai, isliye download_media ko seedha file_id denge.
+        info["dl_file_id"] = file_id
+        if _paid_extra:
+            info.update(_paid_extra)
     if target_msg.video:
         info.update({
             "duration": target_msg.video.duration,
@@ -1513,7 +1561,7 @@ async def download_file_classic(user_client, info, prog_msg, stats=None, uid=Non
         last_update = [time.time()]
         start_time = time.time()
         file_path = await user_client.download_media(
-            target_msg,
+            info.get("dl_file_id") or target_msg,
             file_name=dl_path,
             progress=progress_bar,
             progress_args=(
