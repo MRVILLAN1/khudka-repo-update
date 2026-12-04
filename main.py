@@ -463,7 +463,31 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # bucket ID-sort). Deleted/empty IDs skipped hain, failed nahi.
 # Window 3 try ke baad bhi fail ho to _lost me note hokar aakhir me
 # report hota hai — koi video chup-chaap skip nahi hota.
-VERSION = "v135"
+# v136 (2026-12-04): SKIP-FOLDER BUTTON — clone/extract chalte time
+# ek alag control message par "⏭️ Skip current folder" button aata
+# hai; dabane par chal raha folder wahi ruk jata hai (uske bache hue
+# messages Skipped gine jate hain, Failed nahi) aur agla folder shuru
+# ho jata hai. Control message par current folder ka naam bhi dikhta
+# hai; run khatam hone par control message delete ho jata hai.
+# v137 (2026-12-04): DM DUPLICATE CARD BAND — clone/extract me ab
+# per-file progress card SIRF destination topic me chalega; bot ke
+# DM me wahi card dobara nahi banega (user: "2 jagah 1 chiz chalane
+# se koi fayda nahi"). DM me sirf main status message (folder/pipeline
+# summary) rahega. Direct upload wala hissa (download -> raw send to
+# topic) bilkul nahi chhua gaya.
+# v138 (2026-12-04): TEEN CHANGES (user ki demand par):
+# (1) DIRECT PEHLE — clone/extract me media ab pehle file_id se
+# server-side direct jayega (na download, na upload); fail ho
+# (protected source/reference expire) to purana download+upload
+# rasta apne aap chalega. too_big bhi pehle direct try karega.
+# (2) DEST CARD FIX — folder wala progress card pehle ek hi try par
+# tha, fail ho to chup-chaap gayab (isiliye folder me status bar
+# dikhta hi nahi tha). Ab _make_dest_card fallback chain (raw
+# InputReplyToMessage -> reply -> plain) se card pakka banega aur
+# har file ke baad ✅ edit bhi hoga.
+# (3) DM CLEAN — clone ke per-file "Downloading/Uploading" status
+# edits bot ke DM se hata diye; DM me sirf folder/pipeline summary.
+VERSION = "v138"
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
 # nahi aana chahiye, jaise v51 se pehle tha. v90 ne pehli file ka prefetch
 # download silent kiya tha, par prefetch fail hone par upload_one ka
@@ -4134,6 +4158,8 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
 #   (channels.CreateForumTopic, user account ko ye allowed hai).
 CLONE_STATES = {}  # uid -> {"step": "WAITING_LINK"}
 CLONE_ACTIVE = {}  # uid -> asyncio.Event (cancel flag, /cancel se set hota hai)
+CLONE_SKIP = {}  # v136: uid -> set(topic_key) — user ne jin folders ko skip kiya
+CLONE_CUR_FOLDER = {}  # v136: uid -> (topic_key, folder_name) — abhi chal raha folder
 
 
 def _clone_parse_link(text):
@@ -5802,6 +5828,9 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
         return
     cancel_event = asyncio.Event()
     CLONE_ACTIVE[uid] = cancel_event
+    CLONE_SKIP[uid] = set()  # v136: skip-folder button ke liye
+    _skipset = CLONE_SKIP[uid]
+    _ctrl_msg = None  # v136: skip control message (neeche banta hai)
     try:
         try:
             src = await userbot.get_chat(src_chat)
@@ -5917,22 +5946,80 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
         # v109: dest topic card ke counts ke liye BatchStats.
         _cstats = BatchStats(_total_ids)
         _dprog = None  # v109: dest topic ka per-file progress card
-        _dmprog = None  # v116: DM ka per-file progress card (wahi stats)
+        _dmprog = None  # v137: DM progress card band hai — hamesha None (sirf dest card chalega)
         # v135: folder-copy wala hissa ab ek function hai,
         # taaki har window ke buckets par wahi same code chale.
+        async def _make_dest_card(_tid, _label):
+            """Dest folder (topic) me per-file progress card banao.
+            v138 FIX: pehle sirf send_message(reply_to=...) ek try tha —
+            wo fail (jaise General me reply na ho paye) to card banta hi
+            nahi tha aur koi error bhi nahi dikhta tha, isiliye user ko
+            folder me status bar kabhi dikha hi nahi. Ab pehle wahi
+            raw rasta jo files bhejne me kaam karta hai
+            (InputReplyToMessage), phir reply, phir plain send —
+            card pakka banega, aur har fail log me dikhega."""
+            try:
+                from pyrogram import raw as _rawc
+                import random as _randc
+                _res = await userbot.invoke(_rawc.functions.messages.SendMessage(
+                    peer=dest_peer, message=_label,
+                    random_id=_randc.randint(1, 2**63 - 1),
+                    reply_to=_rawc.types.InputReplyToMessage(
+                        reply_to_msg_id=int(_tid), top_msg_id=int(_tid))))
+                _mid = _updates_msg_id(_res)
+                if _mid:
+                    _cm = await userbot.get_messages(dest_id, _mid)
+                    if _cm and not getattr(_cm, "empty", False):
+                        return _cm
+            except Exception as e:
+                print(f"[CLONE] dest card raw fail (tid={_tid}): {e}", flush=True)
+            try:
+                return await userbot.send_message(
+                    dest_id, _label, reply_to_message_id=_tid)
+            except Exception as e:
+                print(f"[CLONE] dest card reply fail (tid={_tid}): {e}", flush=True)
+            try:
+                return await userbot.send_message(dest_id, _label)
+            except Exception as e:
+                print(f"[CLONE] dest card plain fail: {e}", flush=True)
+            return None
         async def _copy_buckets(_buckets, _ordered):
             nonlocal copied, failed, skipped, _pinned_n, _dprog, _dmprog
             for key in _ordered:
                 msgs = _buckets.get(key, [])
                 if not msgs:
                     continue
+                if key in _skipset:
+                    skipped += len(msgs)
+                    continue
                 dest_tid = dest_map.get(key, 1)
                 fname = topic_titles.get(key, "General") if key != 1 else "General"
+                CLONE_CUR_FOLDER[uid] = (key, fname)
+                if _ctrl_msg is not None and _ctrl_state.get("key") != key:
+                    _ctrl_state["key"] = key
+                    try:
+                        await _ctrl_msg.edit_text(
+                            f"🎛 **Clone control**\n"
+                            f"Abhi chal raha folder: `{fname}`\n\n"
+                            "Skip karna ho to button dabao — ye folder ruk kar agla folder shuru ho jayega.",
+                            parse_mode=enums.ParseMode.MARKDOWN,
+                            reply_markup=InlineKeyboardMarkup([
+                                [InlineKeyboardButton("⏭️ Skip current folder", callback_data="skipfolder")],
+                            ]),
+                        )
+                    except Exception:
+                        pass
                 await safe_edit(status_msg, f"📂 **Folder:** `{fname}`\n"
                                 f"Copy ho raha hai... (total ab tak: ✅ {copied} | ❌ {failed})")
                 _folder_msgs = list(msgs)  # v135: window bucket ID-sort se oldest-first hi hai
                 for _fi, m in enumerate(_folder_msgs, 1):
                     if cancel_event.is_set():
+                        break
+                    if key in _skipset:
+                        # v136: user ne ye folder skip kar diya — is
+                        # folder ke bache hue messages skipped gino
+                        # aur agle folder par jao.
+                        skipped += (len(_folder_msgs) - _fi + 1)
                         break
                     if not m.media and not m.text:
                         skipped += 1
@@ -5940,9 +6027,6 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                     info = _info_from_msg(m, m.id)
                     if info is None:
                         skipped += 1
-                        continue
-                    if info.get("kind") == "too_big":
-                        failed += 1
                         continue
                     if info.get("kind") == "text":
                         _sent_id = await _clone_send_text(userbot, dest_peer, dest_tid, info["text"])
@@ -5954,16 +6038,9 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                         else:
                             failed += 1
                         continue
-                    # v69 visibility: har media file par download aur upload
-                    # dono dikhao, taaki clone me ye pata chale ki kuch ho raha
-                    # hai ya nahi (pehle sirf folder naam dikhta tha).
-                    await safe_edit(status_msg,
-                        f"📂 **Folder:** `{fname}`\n"
-                        f"⬇️ **Download ho raha hai:** `{info.get('file_name') or m.id}` "
-                        f"({_fi}/{len(_folder_msgs)})\n"
-                        f"Total ab tak: ✅ {copied} | ❌ {failed}")
-                    # v109: dest topic me bhi progress card — download (speed)
-                    # + upload (speed) dono usi folder ke topic me dikhenge.
+                    # v138: per-file status ab bot ke DM (status_msg) par
+                    # NAHI jayega — sirf destination folder ke card par
+                    # chalega. DM me sirf folder/pipeline summary rahega.
                     _cstats.done = copied + failed + skipped
                     _cstats.ok = copied
                     _cstats.fail = failed
@@ -5973,56 +6050,64 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                         except Exception:
                             pass
                     _dprog = None
-                    # v116: DM me bhi wahi card — bot chat me stats dikhenge
-                    # (pehle sirf dest topic me card tha, DM me sirf plain
-                    # status text tha). DM card ka lifecycle _dprog jaisa hi.
-                    if _dmprog is not None:
-                        try:
-                            await _dmprog.delete()
-                        except Exception:
-                            pass
-                    _dmprog = None
-                    try:
-                        _dmprog = await client.send_message(
-                            uid, "⏳ Preparing…",
-                            parse_mode=enums.ParseMode.MARKDOWN)
-                    except Exception:
-                        _dmprog = None
-                    try:
-                        _dprog = await userbot.send_message(
-                            dest_id, "⏳ Preparing…",
-                            reply_to_message_id=dest_tid)
-                    except Exception:
-                        _dprog = None
-                    fp = await download_file(userbot, info, _dprog, _cstats, uid, client, _dmprog)
-                    if not fp:
-                        failed += 1
-                        if _dprog is not None:
-                            try:
-                                await safe_edit(_dprog, f"❌ Download fail • ID `{m.id}`")
-                            except Exception:
-                                pass
-                        if _dmprog is not None:
-                            try:
-                                await safe_edit(_dmprog, f"❌ Download fail • ID `{m.id}`")
-                            except Exception:
-                                pass
+                    # v138: dest folder ka progress card — fallback chain
+                    # ke saath pakke se banao (pehle sirf reply-wala try
+                    # tha; wo fail ho to card banta hi nahi tha, isiliye
+                    # folder me status bar dikhta hi nahi tha).
+                    _dprog = await _make_dest_card(
+                        dest_tid, f"⏳ File: {info.get('file_name') or m.id}")
+                    # v138 DIRECT PEHLE: file_id se server-side send —
+                    # na download, na upload, turant copy. Fail ho
+                    # (protected/restricted source ya reference expire)
+                    # to neeche purana download+upload rasta apne aap.
+                    ok = None
+                    _fid = info.get("dl_file_id") or info.get("file_id")
+                    if _fid:
+                        ok = await _raw_send_to_topic(
+                            userbot, dest_peer, dest_tid, info["kind"],
+                            file_id=_fid,
+                            caption=info.get("caption") or "", info=info,
+                            prog_msg=_dprog, stats=_cstats, dm_prog=None)
+                        if ok:
+                            print(f"[CLONE] direct (file_id) copy • ID {m.id}", flush=True)
+                    if not ok:
+                        if info.get("kind") == "too_big":
+                            failed += 1
+                            if _dprog is not None:
+                                try:
+                                    await safe_edit(_dprog, f"❌ Bahut badi file, direct bhi nahi gayi • ID `{m.id}`")
+                                except Exception:
+                                    pass
+                            continue
+                        fp = await download_file(userbot, info, _dprog, _cstats, uid, client, _dmprog)
+                        if not fp:
+                            failed += 1
+                            if _dprog is not None:
+                                try:
+                                    await safe_edit(_dprog, f"❌ Download fail • ID `{m.id}`")
+                                except Exception:
+                                    pass
+                            if _dmprog is not None:
+                                try:
+                                    await safe_edit(_dmprog, f"❌ Download fail • ID `{m.id}`")
+                                except Exception:
+                                    pass
+                            if info.get("tmpdir"):
+                                shutil.rmtree(info["tmpdir"], ignore_errors=True)
+                            continue
+                        ok = await _raw_send_to_topic(
+                            userbot, dest_peer, dest_tid, info["kind"], file_path=fp,
+                            caption=info.get("caption") or "", info=info,
+                            prog_msg=_dprog, stats=_cstats, dm_prog=_dmprog)
                         if info.get("tmpdir"):
                             shutil.rmtree(info["tmpdir"], ignore_errors=True)
-                        continue
-                    await safe_edit(status_msg,
-                        f"📂 **Folder:** `{fname}`\n"
-                        f"⬆️ **Upload ho raha hai:** `{info.get('file_name') or m.id}` "
-                        f"({_fi}/{len(_folder_msgs)})\n"
-                        f"Total ab tak: ✅ {copied} | ❌ {failed}")
-                    ok = await _raw_send_to_topic(
-                        userbot, dest_peer, dest_tid, info["kind"], file_path=fp,
-                        caption=info.get("caption") or "", info=info,
-                        prog_msg=_dprog, stats=_cstats, dm_prog=_dmprog)
-                    if info.get("tmpdir"):
-                        shutil.rmtree(info["tmpdir"], ignore_errors=True)
                     if ok:
                         copied += 1
+                        if _dprog is not None:
+                            try:
+                                await safe_edit(_dprog, f"✅ Ho gaya • {info.get('file_name') or m.id}")
+                            except Exception:
+                                pass
                         # v95 PIN-COPY: source me pinned tha to naye group me bhi pin karo.
                         _sent_id = ok if isinstance(ok, int) else None
                         if m.id in _pinned_ids and _sent_id:
@@ -6049,6 +6134,23 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
         # (prefetch). Har folder ke andar order oldest-first hi
         # rahega, kyunki windows hamesha badhte hue ID par chalte
         # hain aur har bucket ID se sort hota hai.
+        # v136: SKIP-FOLDER control — alag message par button, taaki
+        # status edits se takraye nahi. Jo folder chal raha hoga use
+        # skip karke agla folder shuru ho jayega.
+        _ctrl_state = {"key": None}
+        try:
+            _ctrl_msg = await client.send_message(
+                uid,
+                "🎛 **Clone control**\n"
+                "Koi folder skip karna ho to neeche wala button dabao — "
+                "jo folder abhi chal raha hoga wo skip hokar agla folder shuru ho jayega.",
+                parse_mode=enums.ParseMode.MARKDOWN,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("⏭️ Skip current folder", callback_data="skipfolder")],
+                ]),
+            )
+        except Exception:
+            _ctrl_msg = None
         _wstart = _lo
         _fetch_task = asyncio.create_task(_fetch_window(_wstart))
         _seen = 0
@@ -6093,6 +6195,11 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                 f"⚠️ Ye windows 3 try ke baad bhi read nahi hue: {_lost_txt}\n"
                 "Baaki sab copy ho gaya hai. Sirf inhi ranges ko dobara chala lena — "
                 "koi video chup-chaap skip nahi hua, ye note isiliye diya hai.")
+        if _ctrl_msg is not None:
+            try:
+                await _ctrl_msg.delete()
+            except Exception:
+                pass
         # Invite link (private group kholne ke liye)
         invite = None
         try:
@@ -6122,6 +6229,8 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
         await finish_status(status_msg, done_text)
     finally:
         CLONE_ACTIVE.pop(uid, None)
+        CLONE_SKIP.pop(uid, None)
+        CLONE_CUR_FOLDER.pop(uid, None)
 
 
 async def message_reply(status_msg, text):
@@ -8251,6 +8360,29 @@ async def settings_callbacks(client, query):
             except Exception:
                 pass
         return
+    if data == "skipfolder":
+        # v136: chal rahe folder ko skip karo (clone/extract) — bache
+        # hue messages skipped gine jayenge, agla folder shuru hoga.
+        _cur = CLONE_CUR_FOLDER.get(uid)
+        if uid not in CLONE_ACTIVE or not _cur:
+            try:
+                await query.answer("Abhi koi folder nahi chal raha — clone khatam ho gaya lagta hai.", show_alert=True)
+            except Exception:
+                pass
+            return
+        CLONE_SKIP.setdefault(uid, set()).add(_cur[0])
+        try:
+            await query.answer(f"⏭️ Folder '{_cur[1]}' skip ho raha hai…")
+        except Exception:
+            pass
+        try:
+            await query.message.edit_text(
+                f"⏭️ **Folder skip:** `{_cur[1]}`\n"
+                "Agla folder shuru hote hi control yahin wapas aa jayega.",
+                parse_mode=enums.ParseMode.MARKDOWN)
+        except Exception:
+            pass
+        return
     if data.startswith("rc_"):
         # v129: /removecopyright — copyright wale chhodne ke buttons.
         if data == "rc_leave":
@@ -9798,6 +9930,9 @@ async def main():
     print("👉 V133: SILENT-HANG FIX — folder list fail par bhi bot reply karega, atkega nahi", flush=True)
     print("👉 V134: DEST-KIND SAWAL (group ya channel, banane se pehle) + group-source ko channel samajhne wala bug fix", flush=True)
     print("👉 V135: CLONE PIPELINE — 100-100 ke windows, copy turant shuru, reading saath-saath; deleted ID = skipped (failed nahi)", flush=True)
+    print("👉 V136: SKIP-FOLDER BUTTON — chal raha folder button se skip, agla folder turant shuru", flush=True)
+    print("👉 V137: DM DUPLICATE CARD BAND — progress card sirf destination me chalega, bot DM me nahi", flush=True)
+    print("👉 V138: DIRECT PEHLE (file_id server-side, fail par download+upload) + dest folder card pakka chalega + DM per-file status band", flush=True)
     if not OWNER_ID and SESSION_STRING:
         print("⚠️ OWNER_ID set nahi hai — owner userbot fallback BAND hai "
               "(strangers owner account par download na chala payen). Apni "
