@@ -434,7 +434,16 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # Raw custom-emoji entities raw SendMessage se forward hoti hain. Unsupported
 # media type ko Stars/paid lock assume nahi kiya jata; media unavailable ho to
 # sirf recovered text/caption send hota hai. Baaki bot behaviour preserve.
-VERSION = "v131"
+# v132 (2026-12-04): SAME-TO-SAME MIRROR FIX + CARD STYLE.
+# (1) Folder pehchan Kurigram ke message_thread_id se (upar _clone_topic_key
+# dekho) — group ke saare folders same naam se banege aur har folder ki
+# videos usi folder me jayengi; group ho to group, channel ho to channel
+# (auto-dest/clone pehle jaisa). run_batch ke folder filter (3 jagah) bhi
+# ab wahi key use karte hain, taaki folder wale batch me fresh posts
+# galti se skip na hon.
+# (2) Progress card: VILLAN ke dono side ghumta gol (spinner), dayein
+# wala mirror phase me — stylish symmetric header.
+VERSION = "v132"
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
 # nahi aana chahiye, jaise v51 se pehle tha. v90 ne pehli file ka prefetch
 # download silent kiya tha, par prefetch fail hone par upload_one ka
@@ -1127,7 +1136,12 @@ async def progress_bar(
     # milta hai.
     _spin_frames = ["◐", "◑", "◒", "◓"]
     _si = _tick % len(_spin_frames)
-    _header = _fancy(f"SRC BOT BY MR {_spin_frames[_si]} VILLAN")
+    # v132: user ki demand — VILLAN ke DONO side gol (spinner).
+    # Dayein wala mirror me ghumta hai (ulta phase), taaki dono gol
+    # ek dusre ki taraf ghumte hue lagen. Header ki lambai har frame
+    # me same rehti hai (dono side ek-ek char hi hai).
+    _header = _fancy(f"SRC BOT BY MR {_spin_frames[_si]} VILLAN "
+                     f"{_spin_frames[(-_si) % len(_spin_frames)]}")
     # v119: footer wapas — har side 5 dots (3 ki jagah), ● ek-ek karke
     # (bari bari) aage-peeche chalta hai (ping-pong: bahar -> andar ->
     # bahar, koi jump nahi). Dono side mirror me chalte hain.
@@ -3775,7 +3789,7 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
                 # topic yahin check karo — dusre folder ka ho to download
                 # hi mat karo, seedha skip.
                 if only_topic is not None and pre is not None and pre != "MISSING":
-                    if getattr(pre, "reply_to_top_message_id", None) != only_topic:
+                    if _clone_topic_key(pre) != only_topic:
                         if pending_task is not None and pending_mid == mid:
                             try:
                                 pending_task.cancel()
@@ -3846,7 +3860,7 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
                 # pehle se prepare ho gayi ho to info ke target_msg se topic
                 # check karo — dusre folder ka ho to bina deliver kiye skip.
                 if only_topic is not None:
-                    _mt = getattr(info.get("target_msg"), "reply_to_top_message_id", None)
+                    _mt = _clone_topic_key(info.get("target_msg"))
                     if _mt != only_topic:
                         _skipped_n += 1
                         async with stats.lock:
@@ -3901,7 +3915,7 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
                         pre_n = "MISSING"
                     # v98: agli file dusre folder ki ho to prefetch hi mat karo.
                     if only_topic is not None and pre_n is not None and pre_n != "MISSING":
-                        if getattr(pre_n, "reply_to_top_message_id", None) != only_topic:
+                        if _clone_topic_key(pre_n) != only_topic:
                             continue
                     h = {}
                     holders.append(h)
@@ -4075,8 +4089,15 @@ def _clone_parse_link(text):
 
 
 def _clone_topic_key(msg):
-    """Message kis folder (topic) ka hai: reply_to_top_message_id, warna General (1)."""
-    key = getattr(msg, "reply_to_top_message_id", None)
+    """Message kis folder (topic) ka hai, warna General (1).
+    v132 FIX (Kurigram): forum topic ki asli pehchan message_thread_id
+    hai. Topic ke fresh posts (jo kisi message ke reply nahi hain) me
+    reply_to_top_message_id khaali reh sakta hai — sirf wahi dekhne se
+    wo posts galti se General (1) me gir jate the aur folders ka
+    same-to-same copy bigad jata tha. Ab pehle message_thread_id,
+    phir purana reply_to_top_message_id, warna General."""
+    key = (getattr(msg, "message_thread_id", None)
+           or getattr(msg, "reply_to_top_message_id", None))
     return key if key else 1
 
 
@@ -9564,6 +9585,7 @@ async def main():
     print("👉 V128: /groups + /removecopyright — copyright wale groups dikhao, 1 click se sirf unhe chhodo", flush=True)
     print("👉 V129: /groups hata diya — sirf /removecopyright: copyright count (channel/group) + 1 click remove", flush=True)
     print("👉 V131: RAW TEXT FIX — Pyrogram parse fallback + original Telegram entities/custom emoji", flush=True)
+    print("👉 V132: MIRROR FIX — folders same-to-same (message_thread_id) + card me VILLAN ke dono side ghumta gol", flush=True)
     if not OWNER_ID and SESSION_STRING:
         print("⚠️ OWNER_ID set nahi hai — owner userbot fallback BAND hai "
               "(strangers owner account par download na chala payen). Apni "
