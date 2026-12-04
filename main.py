@@ -443,7 +443,10 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # galti se skip na hon.
 # (2) Progress card: VILLAN ke dono side ghumta gol (spinner), dayein
 # wala mirror phase me — stylish symmetric header.
-VERSION = "v132"
+# v133 (2026-12-04): SILENT-HANG FIX — /batch (Start Forwarding) ke
+# pehle step me folder list nikalne wala call ab try/except me hai;
+# pehle us par error aane se bot bina reply ke atak jata tha.
+VERSION = "v133"
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
 # nahi aana chahiye, jaise v51 se pehle tha. v90 ne pehli file ka prefetch
 # download silent kiya tha, par prefetch fail hone par upload_one ka
@@ -8988,7 +8991,17 @@ async def message_dispatcher(client, message):
             if _ub is None:
                 await message.reply_text("❌ Folder wale group ke liye pehle `/login` karo.")
                 return
-            _topics = await _clone_list_topics(_ub, _cid)
+            # v133 FIX: ye call pehle bina safety ke thi — GetForumTopics
+            # par koi bhi error (session/peer/flood) aaye to poora message
+            # handler chup-chaap mar jata tha, user ko koi reply hi nahi
+            # jata tha (bot atka hua lagta tha). Ab error log hoga aur
+            # flow aage badhega (folder list na mile to range wala step
+            # aayega, bot chup nahi rahega).
+            try:
+                _topics = await _clone_list_topics(_ub, _cid)
+            except Exception as e:
+                print(f"[BATCH] topics list fail (flow aage badhega): {e}", flush=True)
+                _topics = None
             if _topics:
                 _tnames = ", ".join(t for _, t in _topics[:20])
                 _st["step"] = "WAITING_MODE"
@@ -9586,6 +9599,7 @@ async def main():
     print("👉 V129: /groups hata diya — sirf /removecopyright: copyright count (channel/group) + 1 click remove", flush=True)
     print("👉 V131: RAW TEXT FIX — Pyrogram parse fallback + original Telegram entities/custom emoji", flush=True)
     print("👉 V132: MIRROR FIX — folders same-to-same (message_thread_id) + card me VILLAN ke dono side ghumta gol", flush=True)
+    print("👉 V133: SILENT-HANG FIX — folder list fail par bhi bot reply karega, atkega nahi", flush=True)
     if not OWNER_ID and SESSION_STRING:
         print("⚠️ OWNER_ID set nahi hai — owner userbot fallback BAND hai "
               "(strangers owner account par download na chala payen). Apni "
