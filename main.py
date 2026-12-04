@@ -446,7 +446,16 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # v133 (2026-12-04): SILENT-HANG FIX — /batch (Start Forwarding) ke
 # pehle step me folder list nikalne wala call ab try/except me hai;
 # pehle us par error aane se bot bina reply ke atak jata tha.
-VERSION = "v133"
+# v134 (2026-12-04): (1) GROUP->CHANNEL BUG FIX — Kurigram ka ChatType
+# plain Enum hai, string nahi; type == "supergroup" compare hamesha
+# False aata tha, isliye GROUP source ko bhi bot channel samajh kar
+# CHANNEL bana deta tha aur folderwise ki jagah sab flat mix ho jata
+# tha. Ab _chat_type_str() (.value) se sahi pehchan hoti hai.
+# (2) DEST-KIND SAWAL — batch me dest banane se PEHLE bot poochhega:
+# Group banau (folderwise) ya Channel (flat)? Buttons ya group/channel
+# text se jawab. Settings me chat ID set ho to sawal nahi (dest wahi
+# fix hai); clone mode me dest hamesha group, wahan bhi sawal nahi.
+VERSION = "v134"
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
 # nahi aana chahiye, jaise v51 se pehle tha. v90 ne pehli file ka prefetch
 # download silent kiya tha, par prefetch fail hone par upload_one ka
@@ -3387,6 +3396,18 @@ def _parse_channel_input(text):
     return None, None
 
 
+def _chat_type_str(chat):
+    """Chat type ki chhoti string ('group'/'supergroup'/'channel'/...).
+    v134 FIX (Kurigram): Kurigram ka ChatType plain Enum hai, string
+    NAHI hai — isliye type ko seedha "supergroup" se compare karne par
+    hamesha False aata tha, aur bot GROUP source ko bhi channel samajh
+    kar CHANNEL bana deta tha (folderwise copy ki jagah sab mix).
+    .value se hamesha sahi string milti hai."""
+    _t = getattr(chat, "type", None)
+    _v = getattr(_t, "value", _t)
+    return str(_v).lower() if _v else ""
+
+
 async def _resolve_batch_source(client, userbot, chat_id):
     """v98: source khud pehchano. Returns (chat, is_public, is_forum).
     chat None = khul hi nahi raha. Public = username (str), private =
@@ -3405,6 +3426,44 @@ async def _resolve_batch_source(client, userbot, chat_id):
     if chat is None:
         return None, is_public, False
     return chat, is_public, bool(getattr(chat, "is_forum", False))
+
+
+def _dest_kind_question():
+    """v134: dest banane se PEHLE ka sawal — group banau ya channel?
+    User ki demand: batch nikalte time bot khud decide karke channel
+    bana deta tha, folder wala group source bhi channel me flat ja
+    raha tha (sab mix). Ab pehle poochhega."""
+    return (
+        "📂 **Destination kya banau?**\n\n"
+        "• 📂 **Group** — naya group banega, **folderwise** copy hoga "
+        "(folders banege, har folder ki files usi folder me)\n"
+        "• 📢 **Channel** — naya channel banega, saari files **flat** "
+        "ek hi jagah jayengi (channel me folders nahi hote — sab mix)\n\n"
+        "Chuno 👇"
+    )
+
+
+def _dest_kind_kb():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📂 Group (folderwise)", callback_data="destkind_group"),
+         InlineKeyboardButton("📢 Channel (flat)", callback_data="destkind_channel")],
+    ])
+
+
+def _range_prompt(st):
+    """v134: STEP 2/2 range wala prompt (dest-kind choice ke baad bhi
+    wahi text chahiye, isliye helper bana diya)."""
+    _preset = (st or {}).get("preset_start")
+    _range_hint = f"Start locked: `{_preset}` — ab aakhri ID bhejo ya `all` likho.\n\n" if _preset else ""
+    return (
+        "**📦 Batch — STEP 2/2 — Range bhejo**\n\n"
+        f"{_range_hint}"
+        "Message ID range bhejo, jaise **`100-500`**\n"
+        "Ya dusri message ki **link** bhejo — uska ID aakhri ID ban jayega.\n"
+        "Ya **`all`** likho to poori history nikalegi (koi limit nahi).\n"
+        "(Ek number, jaise `100`, ka matlab hai 100 se aakhri tak.)\n\n"
+        "**❌ Cancel:** `/cancel`"
+    )
 
 
 def _parse_batch_range(text, preset_start=None):
@@ -8106,6 +8165,32 @@ async def settings_callbacks(client, query):
         # v123: dest choice — purana dest ya naya banao.
         await _resume_dest_choice(client, query, "old" if data == "dest_old" else "new")
         return
+    if data in ("destkind_group", "destkind_channel"):
+        # v134: dest kind choice — group (folderwise) ya channel (flat).
+        _st2 = USER_STATES.get(uid) or {}
+        if _st2.get("step") != "WAITING_DEST_KIND":
+            try:
+                await query.answer("Ye choice ab purani ho gayi — dobara batch shuru karo.", show_alert=True)
+            except Exception:
+                pass
+            return
+        _st2["dest_kind"] = "group" if data == "destkind_group" else "channel"
+        _st2["step"] = "WAITING_RANGE"
+        USER_STATES[uid] = _st2
+        try:
+            await query.answer()
+        except Exception:
+            pass
+        try:
+            await query.message.edit_text(
+                _range_prompt(_st2), parse_mode=enums.ParseMode.MARKDOWN)
+        except Exception:
+            try:
+                await client.send_message(
+                    uid, _range_prompt(_st2), parse_mode=enums.ParseMode.MARKDOWN)
+            except Exception:
+                pass
+        return
     if data.startswith("rc_"):
         # v129: /removecopyright — copyright wale chhodne ke buttons.
         if data == "rc_leave":
@@ -8985,7 +9070,7 @@ async def message_dispatcher(client, message):
         _cname = getattr(_chat, "title", None) or str(_cid)
         _st["name"] = _cname
         _st["is_forum"] = _is_forum
-        _st["is_group"] = getattr(_chat, "type", None) in ("group", "supergroup")
+        _st["is_group"] = _chat_type_str(_chat) in ("group", "supergroup")
         _ctype = "Public" if _is_pub else "Private"
         if _is_forum:
             if _ub is None:
@@ -9018,6 +9103,18 @@ async def message_dispatcher(client, message):
                     parse_mode=enums.ParseMode.MARKDOWN,
                 )
                 return
+        # v134: dest banane se PEHLE poochho — group banau ya channel?
+        # (settings me chat_id set ho to dest wahi fix hai, sawal nahi)
+        if not get_settings(user_id).get("chat_id"):
+            _st["step"] = "WAITING_DEST_KIND"
+            USER_STATES[user_id] = _st
+            await message.reply_text(
+                f"✅ Source: `{_cname}` ({_ctype})\n\n"
+                + _dest_kind_question(),
+                parse_mode=enums.ParseMode.MARKDOWN,
+                reply_markup=_dest_kind_kb(),
+            )
+            return
         USER_STATES[user_id] = _st
         _range_hint = f"Start locked: `{_preset}` — ab aakhri ID bhejo ya `all` likho.\n\n" if _preset else ""
         await message.reply_text(
@@ -9072,9 +9169,21 @@ async def message_dispatcher(client, message):
                 await message.reply_text(
                     "❌ Ye folder nahi mila. List me se naam bhejo, ya `all` likho.")
                 return
-        USER_STATES[user_id]["step"] = "WAITING_RANGE"
         USER_STATES[user_id]["only_topic"] = _only
         USER_STATES[user_id]["folder_name"] = _folder
+        # v134: dest banane se PEHLE poochho — group ya channel?
+        # (clone mode me dest hamesha group hota hai; settings me dest
+        # fix ho to bhi sawal nahi)
+        if (USER_STATES[user_id].get("mode") != "clone"
+                and not get_settings(user_id).get("chat_id")):
+            USER_STATES[user_id]["step"] = "WAITING_DEST_KIND"
+            await message.reply_text(
+                _dest_kind_question(),
+                parse_mode=enums.ParseMode.MARKDOWN,
+                reply_markup=_dest_kind_kb(),
+            )
+            return
+        USER_STATES[user_id]["step"] = "WAITING_RANGE"
         _preset = USER_STATES[user_id].get("preset_start")
         _range_hint = f"Start locked: `{_preset}` — ab aakhri ID bhejo ya `all` likho.\n\n" if _preset else ""
         await message.reply_text(
@@ -9087,6 +9196,29 @@ async def message_dispatcher(client, message):
             "**❌ Cancel:** `/cancel`",
             parse_mode=enums.ParseMode.MARKDOWN,
         )
+        return
+
+    elif (
+        user_id in USER_STATES
+        and USER_STATES[user_id].get("step") == "WAITING_DEST_KIND"
+    ):
+        # v134: dest kind ka jawab — button ya text (group/channel).
+        _m = text.strip().lower()
+        if _m in ("group", "grup", "g", "📂 group (folderwise)"):
+            USER_STATES[user_id]["dest_kind"] = "group"
+        elif _m in ("channel", "ch", "c", "📢 channel (flat)"):
+            USER_STATES[user_id]["dest_kind"] = "channel"
+        else:
+            await message.reply_text(
+                "👆 Upar wale buttons se chuno — **📂 Group** ya **📢 Channel** "
+                "(ya `group` / `channel` likh do).\n\n"
+                "Cancel karna ho to `/cancel` likho.",
+                parse_mode=enums.ParseMode.MARKDOWN)
+            return
+        USER_STATES[user_id]["step"] = "WAITING_RANGE"
+        await message.reply_text(
+            _range_prompt(USER_STATES[user_id]),
+            parse_mode=enums.ParseMode.MARKDOWN)
         return
 
     elif (
@@ -9155,7 +9287,11 @@ async def message_dispatcher(client, message):
             await run_clone(client, user_id, _src, status_msg,
                             only_topic=_fold, range_start=_rs, range_end=_re)
             return
-        if _st.get("is_group") and _st.get("mode") != "clone":
+        # v134: user ne dest kind chuna ho to wahi chalega; na chuna ho
+        # to purana rule (group source -> group, channel -> channel).
+        _want_group = (_st.get("dest_kind") == "group") or (
+            _st.get("dest_kind") is None and _st.get("is_group"))
+        if _want_group and _st.get("mode") != "clone":
             # v103: GROUP source — apna PRIVATE forum group (ek ID = ek group),
             # folderwise copy (run_clone, dest reuse). Range + folder filter lagte hain.
             USER_STATES.pop(user_id, None)
@@ -9182,7 +9318,7 @@ async def message_dispatcher(client, message):
                 _sd_type = None
                 try:
                     _sd = await _ub3.get_chat(_set_dest)
-                    _sd_type = str(getattr(_sd, "type", "")).lower()
+                    _sd_type = _chat_type_str(_sd)
                 except Exception:
                     await message.reply_text(
                         "❌ Settings me jo chat ID hai wo khul nahi raha — ID galat hai ya tumhara account usme nahi hai.\n"
@@ -9287,7 +9423,7 @@ async def message_dispatcher(client, message):
         # banega, bot auto-admin, dobara wahi reuse hoga. Batch wahi jayega.
         _dest_override = None
         _auto_line = ""
-        if not _st.get("is_group") and _st.get("mode") != "clone":
+        if not _want_group and _st.get("mode") != "clone":
             if _set_dest:
                 # v112: settings chat_id set hai — wahi dest, auto channel
                 # bilkul nahi banega. Bot ko us chat me dekhna chahiye,
@@ -9600,6 +9736,7 @@ async def main():
     print("👉 V131: RAW TEXT FIX — Pyrogram parse fallback + original Telegram entities/custom emoji", flush=True)
     print("👉 V132: MIRROR FIX — folders same-to-same (message_thread_id) + card me VILLAN ke dono side ghumta gol", flush=True)
     print("👉 V133: SILENT-HANG FIX — folder list fail par bhi bot reply karega, atkega nahi", flush=True)
+    print("👉 V134: DEST-KIND SAWAL (group ya channel, banane se pehle) + group-source ko channel samajhne wala bug fix", flush=True)
     if not OWNER_ID and SESSION_STRING:
         print("⚠️ OWNER_ID set nahi hai — owner userbot fallback BAND hai "
               "(strangers owner account par download na chala payen). Apni "
