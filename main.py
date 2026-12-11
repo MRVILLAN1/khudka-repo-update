@@ -6,6 +6,9 @@ import shutil
 import logging
 import asyncio
 import tempfile
+import base64
+import hashlib
+import threading
 from aiohttp import web
 from pyrogram import Client, filters, idle, enums
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, BotCommand
@@ -487,7 +490,33 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # har file ke baad ✅ edit bhi hoga.
 # (3) DM CLEAN — clone ke per-file "Downloading/Uploading" status
 # edits bot ke DM se hata diye; DM me sirf folder/pipeline summary.
-VERSION = "v138"
+# v139 (2026-12-11): AUDIT FIXES — requirements version-pin (alag file),
+# LOG_GROUP_ID ka hardcoded default hata (env na ho to duplicate copy
+# band), JSON save atomic + .bak recovery (corrupt par data chupchaap
+# khaali nahi hoga), sessions.json encrypted save (BOT_TOKEN se key;
+# purani plain file apne aap migrate hogi, backup channel me bhi
+# encrypted jayegi), startup par env check (saaf error), too_big file
+# ka file_id info me rakha taaki 2GB+ par direct/transfer sach me try
+# ho (pehle file_id hi gayab tha, direct kabhi chalta hi nahi tha),
+# duplicate-copy record (same src->dest dobara chalane par pehle se
+# copy hue ID skip; DEDUP_COPIES=0 se band), progress card default
+# 1s -> 3s (edit FloodWait kam), pipeline ka ek bug fix (agli file
+# dusre folder ki ho to current file bhi skip ho jati thi), aur
+# startup banner ki contradictory purani lines saaf.
+# v140 (2026-12-11): PUBLIC FAST WAPAS — public channel slow ho gaya
+# tha, teen wajah mili aur teeno fix:
+# (1) Public channel ka -100 ID ya t.me/c link do to bot use PRIVATE
+#     samajhta tha (is_public sirf username string par True tha) —
+#     har file download+upload hoti thi aur personal dest par 10s
+#     private gap bhi lagta tha. Ab chat ka username dekh kar public
+#     khud pehchanta hai, bot seedha file_id direct copy karega.
+# (2) Public instant copy par bhi har file ke liye 2 progress card
+#     bante-mitte the (DM + dest, 4 API call/file) — public fast me
+#     ab per-file card band, sirf pinned status card chalega.
+# (3) Public direct copy ke baad 2s FAST_GAP lagta tha — ab
+#     PUBLIC_GAP default 0.5s hai (env se badal sakte ho; FloodWait
+#     aaye to PUBLIC_GAP=1 kar dena).
+VERSION = "v140"
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
 # nahi aana chahiye, jaise v51 se pehle tha. v90 ne pehli file ka prefetch
 # download silent kiya tha, par prefetch fail hone par upload_one ka
@@ -519,10 +548,11 @@ PORT = int(os.environ.get("PORT", 8000))
 
 # (Sequential mode me istemal nahi hota; rakha hai taaki purana env var tootey nahi)
 PARALLEL_TASKS = max(1, int(os.environ.get("PARALLEL_TASKS", "3")))
-# Progress card kitne second me update ho (v115: 5 -> 1 — animation smooth
-# chahiye to card har second update hona chahiye; edit FloodWait aaye to
-# safe_edit use chupchaap skip kar deta hai, isliye koi crash nahi hoga).
-PROGRESS_EVERY = float(os.environ.get("PROGRESS_EVERY", "1"))
+# Progress card kitne second me update ho (v139: 1 -> 3 — har second
+# edit se Telegram edit-FloodWait lagta tha aur card atak jata tha.
+# Animation thoda slow chalega, par card zinda rahega. Env se badal
+# sakte ho: PROGRESS_EVERY=1 purana behaviour dega.)
+PROGRESS_EVERY = float(os.environ.get("PROGRESS_EVERY", "3"))
 # v115: animation tick — har ASLI progress edit par +1. Frame isi se
 # chalta hai (time se nahi), isliye typewriter/blink hamesha aage badhta
 # hai, kabhi skip ya ulta nahi.
@@ -543,7 +573,7 @@ ALLOWED_FILE = os.environ.get("ALLOWED_FILE", os.path.join(DATA_DIR, "allowed_us
 SUBS_FILE = os.environ.get("SUBS_FILE", os.path.join(DATA_DIR, "subscriptions.json"))
 # Log group: har user ke naam ka folder (forum topic) yahi banega,
 # aur nikali hui files yahan bhi jayengi (personal ke saath-saath)
-LOG_GROUP_ID = int(os.environ.get("LOG_GROUP_ID", "-1004328020590") or 0) or None
+LOG_GROUP_ID = int(os.environ.get("LOG_GROUP_ID", "0") or 0) or None  # v139: hardcoded default hata diya — env set na ho to log-group duplicate copy BAND
 # v35: Force-join updates channel (@username ya -100... ID). Khali = force join OFF.
 UPDATES_CHANNEL = os.environ.get("UPDATES_CHANNEL", "").strip()
 # v35: /start welcome photo ka URL ya Telegram file_id. Khali = bina photo ke welcome.
@@ -555,6 +585,12 @@ CHANNELS_FILE = os.path.join(DATA_DIR, "channels.json")
 AUTO_DEST_FILE = os.path.join(DATA_DIR, "auto_dest.json")
 # v72 /free: ek ID par sirf ek baar, 10 messages ka trial.
 FREE_FILE = os.path.join(DATA_DIR, "free_used.json")
+# v139: duplicate-copy record — same user+source+dest par pehle se copy
+# hue message ID dobara copy nahi honge. Band karna ho to env
+# DEDUP_COPIES=0 set karo (jaise dest se files delete karke dobara
+# copy karni hon).
+COPIED_FILE = os.path.join(DATA_DIR, "copied_ids.json")
+DEDUP_COPIES = os.environ.get("DEDUP_COPIES", "1").strip() not in ("0", "false", "False", "")
 FREE_LIMIT = 10
 # v72: Ek batch me max 5000 posts tha (user ne 5000 bola tha).
 # v108: range UNLIMITED kar diya — ye constant ab use nahi hota, sirf
@@ -568,6 +604,9 @@ SLOW_GAP = float(os.environ.get("SLOW_GAP", "3"))
 # v50 PRIVATE GAP: sirf private channel batch me 10s countdown gap.
 # Public (/public) par ye nahi lagta, wahan FAST/SLOW hi rehta hai.
 PRIVATE_GAP = float(os.environ.get("PRIVATE_GAP", "10"))
+# v140: public direct (instant) copy ke beech ka gap. Pehle FAST_GAP
+# (2s) lagta tha, isliye instant copy bhi slow lagti thi.
+PUBLIC_GAP = float(os.environ.get("PUBLIC_GAP", "0.5"))
 # v40 SPEED: metadata ek hi get_messages call me itne messages ka aata hai
 # (pehle har message ke liye alag call thi — 100 files par 100 requests).
 # Max 200 (Telegram limit).
@@ -589,7 +628,7 @@ except ValueError:
     BACKUP_CHAT_ID = None
 _BACKUP_KNOWN = ("sessions.json", "allowed_users.json", "subscriptions.json",
                   "user_settings.json", "user_topics.json", "channels.json", "free_used.json",
-                  "auto_dest.json")
+                  "auto_dest.json", "copied_ids.json")
 _BACKUP_MSG_IDS = {}  # filename -> aakhri backup message id (delete-and-replace)
 
 
@@ -665,6 +704,7 @@ async def _backup_restore_all():
         # isliye restart par mapping gayab ho jati thi aur naya group /
         # channel ban jata tha. Ab restore hoga — purana dest reuse hoga.
         "auto_dest.json": AUTO_DEST_FILE,
+        "copied_ids.json": COPIED_FILE,
     }
     for fname, path in stores.items():
         try:
@@ -679,6 +719,10 @@ async def _backup_restore_all():
             if latest is None:
                 continue
             await user.download_media(latest, file_name=path)
+            try:
+                os.chmod(path, 0o600)  # v139: data file sirf owner padhe
+            except Exception:
+                pass
             _BACKUP_MSG_IDS[fname] = latest.id
             print(f"backup restore: {fname} OK", flush=True)
         except Exception as e:
@@ -723,18 +767,129 @@ _OWNER_UB_STARTED = False
 
 
 # --- JSON STORAGE + PERMISSION HELPERS ---
-def _load_json(path, default):
+# v139: JSON storage surakshit kiya —
+# (1) Save atomic hai: pehle temp file, phir os.replace. Redeploy/crash
+#     beech me aaye to purani file aadhi likhi hui corrupt nahi hogi.
+#     Replace se pehle purani file ki .bak copy bhi banti hai.
+# (2) Load par file corrupt mile to chupchaap khaali data nahi milega:
+#     pehle .bak se recovery, wo bhi na mile to corrupt file
+#     .corrupt-<time> naam se side me rakh kar log me zor se warning.
+# (3) sessions.json ENCRYPTED save hoti hai (Fernet; key env
+#     DATA_ENCRYPTION_KEY se, na ho to BOT_TOKEN se banti hai).
+#     Purani plain sessions.json waise hi padh jayegi aur agle save
+#     par apne aap encrypted ho jayegi. Backup channel me bhi
+#     encrypted file hi jayegi. DHYAN: BOT_TOKEN badla (aur
+#     DATA_ENCRYPTION_KEY set nahi hai) to purani sessions khulengi
+#     nahi — sab users ko dobara /login karna padega.
+# (4) Data files ki permission 600 (sirf owner padh sakta hai).
+_JSON_LOCK = threading.Lock()
+_FERNET_CACHE = [None, False]  # [fernet_obj, tried]
+
+
+def _fernet():
+    if _FERNET_CACHE[1]:
+        return _FERNET_CACHE[0]
+    _FERNET_CACHE[1] = True
+    material = os.environ.get("DATA_ENCRYPTION_KEY", "").strip() or BOT_TOKEN
+    if not material:
+        return None
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+        from cryptography.fernet import Fernet
+        key = base64.urlsafe_b64encode(
+            hashlib.sha256(material.encode("utf-8")).digest())
+        _FERNET_CACHE[0] = Fernet(key)
+    except Exception as e:
+        print(f"[DATA] encryption library nahi mili ({e}) — sessions "
+              "PLAIN save hongi. requirements.txt update karke redeploy karo.",
+              flush=True)
+        _FERNET_CACHE[0] = None
+    return _FERNET_CACHE[0]
+
+
+def _is_sessions_path(path):
+    try:
+        return os.path.abspath(path) == os.path.abspath(SESSIONS_FILE)
     except Exception:
+        return os.path.basename(path) == "sessions.json"
+
+
+def _decode_stored(path, data):
+    """Encrypted sessions payload ko asli data me badlo. Plain data
+    (purani file / baaki JSON) waise ka waisa wapas."""
+    if isinstance(data, dict) and "_enc_v1" in data:
+        f = _fernet()
+        if f is None:
+            raise ValueError("encrypted sessions hain par key nahi mili "
+                             "(BOT_TOKEN / DATA_ENCRYPTION_KEY check karo)")
+        return json.loads(f.decrypt(str(data["_enc_v1"]).encode()).decode("utf-8"))
+    return data
+
+
+def _read_json_file(path):
+    with open(path, "r", encoding="utf-8") as fh:
+        return _decode_stored(path, json.load(fh))
+
+
+def _load_json(path, default):
+    if not os.path.exists(path):
         return default
+    try:
+        data = _read_json_file(path)
+        if isinstance(default, (dict, list)) and not isinstance(data, type(default)):
+            raise ValueError(f"galat type mila: {type(data).__name__}")
+        return data
+    except Exception as e:
+        print(f"[DATA] {os.path.basename(path)} padh nahi paya: {e}", flush=True)
+    # .bak se recovery try karo
+    bak = path + ".bak"
+    if os.path.exists(bak):
+        try:
+            data = _read_json_file(bak)
+            if isinstance(default, (dict, list)) and not isinstance(data, type(default)):
+                raise ValueError("bak me bhi galat type")
+            print(f"[DATA] {os.path.basename(path)} .bak se recover ho gaya", flush=True)
+            return data
+        except Exception as e:
+            print(f"[DATA] .bak recovery bhi fail: {e}", flush=True)
+    # Corrupt file side me rakho taaki agla save use mita na de
+    try:
+        quarantine = f"{path}.corrupt-{int(time.time())}"
+        os.replace(path, quarantine)
+        print(f"[DATA] ⚠️ Corrupt file side me rakhi: {quarantine} — "
+              "ab khaali data se shuru hoga. Backup channel set hai to "
+              "redeploy par wahan se wapas aa jayega.", flush=True)
+    except Exception:
+        pass
+    return default
 
 
 def _save_json(path, data):
     try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f)
+        payload = data
+        if _is_sessions_path(path):
+            f = _fernet()
+            if f is not None:
+                payload = {"_enc_v1": f.encrypt(
+                    json.dumps(data).encode("utf-8")).decode()}
+        folder = os.path.dirname(os.path.abspath(path))
+        os.makedirs(folder, exist_ok=True)
+        with _JSON_LOCK:
+            tmp = f"{path}.tmp.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+                fh.flush()
+                os.fsync(fh.fileno())
+            try:
+                os.chmod(tmp, 0o600)
+            except Exception:
+                pass
+            if os.path.exists(path):
+                try:
+                    shutil.copy2(path, path + ".bak")
+                    os.chmod(path + ".bak", 0o600)
+                except Exception:
+                    pass
+            os.replace(tmp, path)
     except Exception as e:
         print(f"save {path} failed: {e}", flush=True)
         return
@@ -747,6 +902,65 @@ def _save_json(path, data):
                 loop.create_task(_backup_upload(fname, path))
         except Exception:
             pass
+
+
+# --- v139: DUPLICATE-COPY RECORD ---
+# key = "uid|src|dest", value = copy hue message IDs ka set.
+# Har 20 naye ID par file save hoti hai (har file par save = slow),
+# aur run khatam hone par _dedup_flush() bacha hua save kar deta hai.
+_COPIED_CACHE = [None]
+_COPIED_DIRTY = [0]
+
+
+def _dedup_key(uid, src, dest):
+    return f"{uid}|{src}|{dest}"
+
+
+def _copied_load():
+    if _COPIED_CACHE[0] is None:
+        raw = _load_json(COPIED_FILE, {})
+        cache = {}
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                try:
+                    cache[str(k)] = {int(x) for x in (v or [])}
+                except Exception:
+                    continue
+        _COPIED_CACHE[0] = cache
+    return _COPIED_CACHE[0]
+
+
+def _dedup_seen(key, mid):
+    if not DEDUP_COPIES:
+        return False
+    try:
+        return int(mid) in _copied_load().get(key, set())
+    except Exception:
+        return False
+
+
+def _dedup_mark(key, mid):
+    if not DEDUP_COPIES:
+        return
+    try:
+        cache = _copied_load()
+        cache.setdefault(key, set()).add(int(mid))
+        _COPIED_DIRTY[0] += 1
+        if _COPIED_DIRTY[0] >= 20:
+            _dedup_flush()
+    except Exception as e:
+        print(f"[DEDUP] mark fail: {e}", flush=True)
+
+
+def _dedup_flush():
+    if not DEDUP_COPIES or _COPIED_CACHE[0] is None or _COPIED_DIRTY[0] == 0:
+        return
+    try:
+        out = {k: sorted(v)[-20000:] for k, v in _COPIED_CACHE[0].items() if v}
+        _save_json(COPIED_FILE, out)
+        _COPIED_DIRTY[0] = 0
+    except Exception as e:
+        print(f"[DEDUP] flush fail: {e}", flush=True)
 
 
 def _load_allowed():
@@ -1130,6 +1344,8 @@ async def progress_bar(
     stats=None, uid=None, bot_client=None, dest_msg=None
 ):
     """Premium style progress bar (screenshot wala design)."""
+    if message is None and dest_msg is None:
+        return  # v140: card hi nahi hai to edit ka kaam bhi nahi
     now = time.time()
     if (now - last_update[0]) < PROGRESS_EVERY and current != total:
         return
@@ -1544,7 +1760,16 @@ def _info_from_msg(target_msg, msg_id):
         return None
     file_size = getattr(media_obj, "file_size", 0) or 0
     if file_size > 2097152000:
-        return {"kind": "too_big", "msg_id": msg_id,
+        # v139: pehle yahan sirf kind=too_big jaata tha, file_id gayab —
+        # isliye 2GB+ par direct copy kabhi try hi nahi hota tha.
+        # Ab asli kind + file_id saath jayega, taaki server-side
+        # direct/transfer copy pehle try ho (download ki zaroorat nahi).
+        return {"kind": "too_big", "real_kind": kind, "msg_id": msg_id,
+                "file_id": file_id, "dl_file_id": file_id,
+                "file_size": file_size,
+                "file_name": os.path.basename(
+                    getattr(media_obj, "file_name", "") or f"media_{msg_id}"),
+                "caption": target_msg.caption or "",
                 "target_msg": target_msg}  # v98: topic filter ke liye
 
     fname = getattr(media_obj, "file_name", "") or ""
@@ -2912,10 +3137,28 @@ async def upload_one(client, userbot, uid, dest_chat, topic_id, status_msg, info
                     info["pinned_done"] = True
             return True
         if kind == "too_big":
-            print(f"[BATCH FAIL] msg {info['msg_id']}: TOO_BIG (2GB se badi file, skip hui)", flush=True)
+            # v139: 2GB+ file download nahi hogi, par server-side
+            # direct/transfer copy pehle try karo — wo size limit
+            # se bandha nahi hai. Fail ho tabhi purana fail message.
+            _rk = info.get("real_kind") or "document"
+            _fid = info.get("file_id")
+            _ok_big = None
+            if _fid and (userbot is None or userbot is client):
+                _ok_big = await _direct_fast(
+                    client, dest_chat, group_id, topic_id,
+                    _rk, _fid, cap, info)
+            elif _fid and userbot is not None:
+                _ok_big = await _transfer_fast(
+                    client, userbot, dest_chat, group_id, topic_id,
+                    _rk, _fid, cap, info)
+            if _ok_big:
+                info["delivered_fast"] = True
+                print(f"[BATCH] msg {info['msg_id']}: 2GB+ file direct copy ho gayi", flush=True)
+                return True
+            print(f"[BATCH FAIL] msg {info['msg_id']}: TOO_BIG (2GB se badi, direct bhi fail)", flush=True)
             await client.send_message(
                 dest_chat,
-                f"⚠️ **Message {info['msg_id']}:** File 2GB se badi hai.",
+                f"⚠️ **Message {info['msg_id']}:** File 2GB se badi hai aur direct copy bhi nahi hui.",
                 parse_mode=enums.ParseMode.MARKDOWN,
             )
             return False
@@ -3443,7 +3686,10 @@ def _chat_type_str(chat):
 async def _resolve_batch_source(client, userbot, chat_id):
     """v98: source khud pehchano. Returns (chat, is_public, is_forum).
     chat None = khul hi nahi raha. Public = username (str), private =
-    -100 (int). Forum = chat.is_forum."""
+    -100 (int). Forum = chat.is_forum.
+    v140: -100 ID wala channel bhi public ho sakta hai — chat ka
+    username ho to public hi manenge, warna public channel bhi
+    private wale slow raste (download+upload) par chala jata tha."""
     is_public = isinstance(chat_id, str)
     chat = None
     try:
@@ -3457,6 +3703,8 @@ async def _resolve_batch_source(client, userbot, chat_id):
             chat = None
     if chat is None:
         return None, is_public, False
+    if getattr(chat, "username", None):
+        is_public = True
     return chat, is_public, bool(getattr(chat, "is_forum", False))
 
 
@@ -3744,8 +3992,33 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
     # pehle ki tarah user ka apna userbot session lagega.
     is_public = isinstance(src_chat, str)
     userbot = await get_userbot(owner_id)
+    # v140: source pehle resolve karo — public channel ka -100 ID ya
+    # t.me/c link aaya ho to username dekh kar public pehchano, warna
+    # wo private wale slow raste (har file download+upload + 10s gap)
+    # par chala jata tha. Public ho to bot khud fetch karega aur
+    # file_id direct (instant) copy chalegi, login ki bhi zaroorat nahi.
+    _src_chat = None
+    try:
+        _src_chat, _src_pub, _src_forum = await _resolve_batch_source(client, userbot, src_chat)
+        if _src_chat is not None:
+            _src_title = getattr(_src_chat, "title", None) or str(src_chat)
+            _src_type = getattr(_src_chat, "type", None)
+            _src_type = _src_type.value if _src_type is not None else "?"
+            print(f"[BATCH] source: '{_src_title}' ({_src_type}" + (" forum" if _src_forum else "") + f") id={src_chat}", flush=True)
+            _uname = getattr(_src_chat, "username", None)
+            if _uname and not is_public:
+                print(f"[PUBLIC] v140 auto-detect: ye public hai (@{_uname}) — "
+                      "direct fast path chalega, download nahi hoga", flush=True)
+                src_chat = _uname
+                is_public = True
+            if is_public and not public_fast:
+                public_fast = True
+        else:
+            print(f"[BATCH] source: {src_chat} (resolve nahi hua)", flush=True)
+    except Exception as _e:
+        print(f"[BATCH] source resolve fail: {_e}", flush=True)
     if is_public:
-        fetch_client = client  # bot khud fetch/download karega
+        fetch_client = client  # bot khud fetch karega, file_id bot ka apna
     elif not userbot:
         await client.send_message(
             owner_id,
@@ -3755,20 +4028,6 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
         return
     else:
         fetch_client = userbot
-
-    # v124: batch shuru hote hi log me source ka naam/ID/type likho —
-    # galat chat fetch ho rahi ho to turant pata chal jaye.
-    try:
-        _src_chat, _src_pub, _src_forum = await _resolve_batch_source(client, userbot, src_chat)
-        if _src_chat is not None:
-            _src_title = getattr(_src_chat, "title", None) or str(src_chat)
-            _src_type = getattr(_src_chat, "type", None)
-            _src_type = _src_type.value if _src_type is not None else "?"
-            print(f"[BATCH] source: '{_src_title}' ({_src_type}" + (" forum" if _src_forum else "") + f") id={src_chat}", flush=True)
-        else:
-            print(f"[BATCH] source: {src_chat} (resolve nahi hua)", flush=True)
-    except Exception as _e:
-        print(f"[BATCH] source log fail: {_e}", flush=True)
 
     ids = list(range(start_id, end_id + 1))
     total = len(ids)
@@ -3792,6 +4051,7 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
     # Settings: agar user ne chat ID set kiya hai to files wahi jayengi.
     # v101: dest_override (auto-dest channel) ho to wahi pehle chalega.
     dest_chat = dest_override or get_settings(owner_id)["chat_id"] or owner_id
+    _dedup_k = _dedup_key(owner_id, src_chat, dest_chat)  # v139
     # Log group me user ke naam ka folder (topic) banao
     topic_id = await get_or_create_topic(userbot, owner_id)
     # v50: user ne jo link diya, wo uske folder me record ho jaye
@@ -3872,6 +4132,25 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
             for ci, mid in enumerate(chunk):
                 if cancel_event.is_set():
                     break
+                # v139: ye ID pehle isi src->dest par copy ho chuka hai
+                # to dobara copy mat karo (duplicate rokna).
+                if _dedup_seen(_dedup_k, mid):
+                    if pending_task is not None and pending_mid == mid:
+                        try:
+                            pending_task.cancel()
+                        except Exception:
+                            pass
+                        pending_task = None
+                        if pending_holder is not None:
+                            _cleanup_prepared(pending_holder)
+                            _drop_holder(holders, pending_holder)
+                            pending_holder = None
+                    _skipped_n += 1
+                    async with stats.lock:
+                        stats.done += 1
+                    _batch_save_progress(owner_id, src_chat, start_id, end_id, mid, public_fast)
+                    await _update_batch_status(status_msg, stats)
+                    continue
                 # STEP 1: metadata lao (pipeline se ya fresh)
                 if fetched is None:
                     pre = None          # chunk fail — purana per-id fetch chlega
@@ -3970,7 +4249,13 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
                 # Pending-task wali file ke liye purana delete karke naya
                 # banao; inline (early) file ka prog_msg pehle se is file
                 # ka hai, use wahi rehne do taaki download progress na mite.
-                if not early_prog:
+                if public_fast:
+                    # v140: public instant copy par per-file card
+                    # banana-mitna hi sabse badi deri thi (4 API
+                    # call/file). Ab sirf pinned status card chalega.
+                    prog_msg = None
+                    dest_prog_msg = None
+                elif not early_prog:
                     if prog_msg:
                         try:
                             await prog_msg.delete()
@@ -4008,14 +4293,19 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
                     else:
                         pre_n = "MISSING"
                     # v98: agli file dusre folder ki ho to prefetch hi mat karo.
-                    if only_topic is not None and pre_n is not None and pre_n != "MISSING":
-                        if _clone_topic_key(pre_n) != only_topic:
-                            continue
-                    h = {}
-                    holders.append(h)
-                    pending_task = asyncio.create_task(_prepare(nxt, pre_n, h))
-                    pending_mid = nxt
-                    pending_holder = h
+                    # v139 BUG FIX: pehle yahan `continue` tha — agli file
+                    # dusre folder ki hote hi CURRENT file bhi bina copy
+                    # hue skip ho jati thi. Ab sirf prefetch rukega.
+                    _skip_prefetch = (
+                        only_topic is not None and pre_n is not None
+                        and pre_n != "MISSING"
+                        and _clone_topic_key(pre_n) != only_topic)
+                    if not _skip_prefetch:
+                        h = {}
+                        holders.append(h)
+                        pending_task = asyncio.create_task(_prepare(nxt, pre_n, h))
+                        pending_mid = nxt
+                        pending_holder = h
                 # STEP 2: deliver karo (fast file_id ya download+upload), phir agli file
                 # prog_msg = per-file progress (alag message), status_msg = pinned batch
                 # v96: ye file source me pinned thi ya nahi — upload_one ko batao.
@@ -4034,6 +4324,8 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
                         stats.ok += 1
                     else:
                         stats.fail += 1
+                if ok_one:
+                    _dedup_mark(_dedup_k, mid)  # v139
                 if not ok_one:
                     print(f"[BATCH FAIL] msg {mid}: upload_one False (reason upar wali fail line me hai)", flush=True)
                 if isinstance(info, dict) and info.get("pinned_done"):
@@ -4069,9 +4361,12 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
                             ) else SLOW_GAP
                             await asyncio.sleep(gap)
                     else:
-                        gap = FAST_GAP if (
-                            isinstance(info, dict) and info.get("delivered_fast")
-                        ) else SLOW_GAP
+                        # v140: public direct copy ke baad sirf
+                        # PUBLIC_GAP (0.5s), pehle 2s lagta tha.
+                        if isinstance(info, dict) and info.get("delivered_fast"):
+                            gap = PUBLIC_GAP if public_fast else FAST_GAP
+                        else:
+                            gap = SLOW_GAP
                         await asyncio.sleep(gap)
             i += len(chunk)
     finally:
@@ -4080,6 +4375,7 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
         # nahi karega).
         if ACTIVE_BATCHES.get(owner_id) is cancel_event:
             ACTIVE_BATCHES.pop(owner_id, None)
+        _dedup_flush()  # v139
         # Background prefetch task roko + uske temp files saaf karo
         if locals().get("pending_task") is not None:
             try:
@@ -5279,8 +5575,20 @@ async def run_organize(client, uid, src_chat, status_msg):
                     skipped += 1
                     continue
                 if info.get("kind") == "too_big":
-                    failed += 1
-                    f_failed += 1
+                    # v139: 2GB+ par pehle server-side direct copy try
+                    _ok_big = None
+                    if info.get("file_id"):
+                        _ok_big = await _raw_send_to_topic(
+                            userbot, dest_peer, dest_tid,
+                            info.get("real_kind") or "document",
+                            file_id=info["file_id"],
+                            caption=info.get("caption") or "", info=info)
+                    if _ok_big:
+                        copied += 1
+                        f_copied += 1
+                    else:
+                        failed += 1
+                        f_failed += 1
                     continue
                 if info.get("kind") == "text":
                     if await _clone_send_text(userbot, dest_peer, dest_tid, info["text"]):
@@ -5477,8 +5785,20 @@ async def run_arrange(client, uid, src_chat, dest_chat, status_msg):
                     skipped += 1
                     continue
                 if info.get("kind") == "too_big":
-                    failed += 1
-                    f_failed += 1
+                    # v139: 2GB+ par pehle server-side direct copy try
+                    _ok_big = None
+                    if info.get("file_id"):
+                        _ok_big = await _raw_send_to_topic(
+                            userbot, dest_peer, dest_tid,
+                            info.get("real_kind") or "document",
+                            file_id=info["file_id"],
+                            caption=info.get("caption") or "", info=info)
+                    if _ok_big:
+                        copied += 1
+                        f_copied += 1
+                    else:
+                        failed += 1
+                        f_failed += 1
                     continue
                 if info.get("kind") == "text":
                     if await _clone_send_text(userbot, dest_peer, dest_tid, info["text"]):
@@ -5697,8 +6017,20 @@ async def run_fbatch(client, uid, src_chat, dest_chat, status_msg):
                     skipped += 1
                     continue
                 if info.get("kind") == "too_big":
-                    failed += 1
-                    f_failed += 1
+                    # v139: 2GB+ par pehle server-side direct copy try
+                    _ok_big = None
+                    if info.get("file_id"):
+                        _ok_big = await _raw_send_to_topic(
+                            userbot, dest_peer, dest_tid,
+                            info.get("real_kind") or "document",
+                            file_id=info["file_id"],
+                            caption=info.get("caption") or "", info=info)
+                    if _ok_big:
+                        copied += 1
+                        f_copied += 1
+                    else:
+                        failed += 1
+                        f_failed += 1
                     continue
                 if info.get("kind") == "text":
                     sent = False
@@ -5912,6 +6244,7 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                 await message_reply(status_msg, "❌ Naya group nahi ban paya (koi id nahi mili).")
                 return
         dest_peer = await userbot.resolve_peer(dest_id)
+        _dedup_k = _dedup_key(uid, src_chat, dest_id)  # v139
         # STEP 3: same folders naye group me (General = 1, pehle se hota hai)
         dest_map = {1: 1}
         if topics:
@@ -6024,6 +6357,10 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                     if not m.media and not m.text:
                         skipped += 1
                         continue
+                    # v139: pehle se copy hua ID dobara mat copy karo
+                    if _dedup_seen(_dedup_k, m.id):
+                        skipped += 1
+                        continue
                     info = _info_from_msg(m, m.id)
                     if info is None:
                         skipped += 1
@@ -6032,6 +6369,7 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                         _sent_id = await _clone_send_text(userbot, dest_peer, dest_tid, info["text"])
                         if _sent_id:
                             copied += 1
+                            _dedup_mark(_dedup_k, m.id)  # v139
                             if m.id in _pinned_ids and isinstance(_sent_id, int):
                                 if await _pin_delivered(userbot, client, dest_id, _sent_id):
                                     _pinned_n += 1
@@ -6103,6 +6441,7 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                             shutil.rmtree(info["tmpdir"], ignore_errors=True)
                     if ok:
                         copied += 1
+                        _dedup_mark(_dedup_k, m.id)  # v139
                         if _dprog is not None:
                             try:
                                 await safe_edit(_dprog, f"✅ Ho gaya • {info.get('file_name') or m.id}")
@@ -6228,6 +6567,7 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
             done_text = "🛑 **Clone stopped.**\n" + done_text
         await finish_status(status_msg, done_text)
     finally:
+        _dedup_flush()  # v139
         CLONE_ACTIVE.pop(uid, None)
         CLONE_SKIP.pop(uid, None)
         CLONE_CUR_FOLDER.pop(uid, None)
@@ -9834,6 +10174,25 @@ async def _telegram_watchdog():
 
 
 async def main():
+    # v139: env check pehle — khaali API_ID/API_HASH/BOT_TOKEN par
+    # cryptic crash-loop ki jagah saaf message milega ki kya missing hai.
+    _missing = [name for name, val in
+                (("API_ID", API_ID), ("API_HASH", API_HASH),
+                 ("BOT_TOKEN", BOT_TOKEN)) if not val]
+    if _missing:
+        print("❌ START NAHI HOGA — ye env variables set nahi hain: "
+              + ", ".join(_missing), flush=True)
+        print("Koyeb dashboard -> apni service -> Settings -> "
+              "Environment variables me ye teeno daalo, phir redeploy karo. "
+              "API_ID/API_HASH my.telegram.org se, BOT_TOKEN @BotFather se milta hai.",
+              flush=True)
+        raise SystemExit(1)
+    if not OWNER_ID:
+        print("⚠️ OWNER_ID set nahi hai — open mode chalega. Apni ID "
+              "OWNER_ID me daalna behtar hai.", flush=True)
+    if not BACKUP_CHAT_ID:
+        print("⚠️ BACKUP_CHAT_ID set nahi hai — bina volume ke redeploy "
+              "par sessions/subscriptions ud jayenge.", flush=True)
     await start_web_server()
 
     print("🚀 Starting Bot Client...", flush=True)
@@ -9881,7 +10240,7 @@ async def main():
     # v88: TRANSFER BAND — user ne video wala direct upload wapas maanga
     # (instant nahi, uploading complete hote hi delivery). Isliye startup
     # me transfer ON ka dawa nahi, direct upload mode dikhega.
-    print("👉 DIRECT UPLOAD MODE: ON (transfer OFF) — private files download+upload se, uploading complete hote hi delivery", flush=True)
+    print("👉 DIRECT PEHLE: clone/extract me file_id server-side copy pehle, fail par download+upload fallback", flush=True)
     print("👉 FAIL LOGGING: ON — har failed/skipped msg ID log me reason ke saath aayega", flush=True)
     print("👉 MULTI: cached media session — ExportAuthorization sirf pehli baar per DC, har file par nahi", flush=True)
     print("👉 MODE: sequential delivery + PIPELINED download (N upload + N+1 download)", flush=True)
@@ -9933,6 +10292,8 @@ async def main():
     print("👉 V136: SKIP-FOLDER BUTTON — chal raha folder button se skip, agla folder turant shuru", flush=True)
     print("👉 V137: DM DUPLICATE CARD BAND — progress card sirf destination me chalega, bot DM me nahi", flush=True)
     print("👉 V138: DIRECT PEHLE (file_id server-side, fail par download+upload) + dest folder card pakka chalega + DM per-file status band", flush=True)
+    print("👉 V139: AUDIT FIX — version-pin, log-group default band, atomic+encrypted data, env check, 2GB+ direct, duplicate-copy record, card 3s", flush=True)
+    print(f"👉 V140: PUBLIC FAST WAPAS — public channel ID se bhi auto-detect, per-file card band, gap {PUBLIC_GAP}s", flush=True)
     if not OWNER_ID and SESSION_STRING:
         print("⚠️ OWNER_ID set nahi hai — owner userbot fallback BAND hai "
               "(strangers owner account par download na chala payen). Apni "
