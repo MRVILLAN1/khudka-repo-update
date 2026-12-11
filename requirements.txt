@@ -1,6 +1,10 @@
-kurigram
-tgcrypto
-aiohttp
-Pillow
-pypdf
-reportlab
+# v139: sab version PIN kiye hain — bina pin ke naya update aate hi
+# bot bina code change ke toot sakta tha. Version badalna ho to pehle
+# test karke badlo, seedha latest mat lagao.
+kurigram==2.2.28
+tgcrypto==1.2.5
+aiohttp==3.10.5
+Pillow==10.4.0
+pypdf==4.3.1
+reportlab==4.2.2
+cryptography==43.0.1
