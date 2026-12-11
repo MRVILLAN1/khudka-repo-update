@@ -1,0 +1,20 @@
+# v139: ye files GitHub par KABHI nahi jani chahiye — inme login
+# sessions aur secrets hote hain.
+.env
+*.session
+*.session-journal
+sessions.json
+sessions.json.bak
+allowed_users.json
+subscriptions.json
+user_settings.json
+user_topics.json
+channels.json
+auto_dest.json
+free_used.json
+batch_resume.json
+copied_ids.json
+*.bak
+*.corrupt-*
+*.tmp.*
+__pycache__/
