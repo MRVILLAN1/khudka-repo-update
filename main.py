@@ -582,7 +582,7 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # UPLOAD_WORKERS default 2 se 3. MULTI_PARTS ka floor 2 hai, taaki
 # purana env MULTI_PARTS=1 speed ko 2.5 MB/s par na rok de; poori
 # speed ke liye env me MULTI_PARTS=3 set karo ya env hata do.
-VERSION = "v150"
+VERSION = "v152"
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
 # nahi aana chahiye, jaise v51 se pehle tha. v90 ne pehli file ka prefetch
 # download silent kiya tha, par prefetch fail hone par upload_one ka
@@ -669,7 +669,7 @@ FAST_GAP = float(os.environ.get("FAST_GAP", "2"))
 SLOW_GAP = float(os.environ.get("SLOW_GAP", "3"))
 # v50 PRIVATE GAP: sirf private channel batch me 10s countdown gap.
 # Public (/public) par ye nahi lagta, wahan FAST/SLOW hi rehta hai.
-PRIVATE_GAP = float(os.environ.get("PRIVATE_GAP", "10"))
+PRIVATE_GAP = float(os.environ.get("PRIVATE_GAP", "4"))  # v152: 10->4, smart gap FloodWait sambhal lega
 # v140: public direct (instant) copy ke beech ka gap. Pehle FAST_GAP
 # (2s) lagta tha, isliye instant copy bhi slow lagti thi.
 PUBLIC_GAP = float(os.environ.get("PUBLIC_GAP", "0.5"))
@@ -1628,7 +1628,9 @@ async def _fetch_chunk(user_client, src_chat, id_chunk):
     last_err = None
     for attempt in range(3):
         try:
-            msgs = await user_client.get_messages(src_chat, list(id_chunk))
+            msgs = await asyncio.wait_for(
+                user_client.get_messages(src_chat, list(id_chunk)),
+                timeout=90)  # v152: scan hang na ho
             out = {}
             for m in msgs:
                 if m and not m.empty and m.id:
@@ -2084,7 +2086,7 @@ async def download_file_classic(user_client, info, prog_msg, stats=None, uid=Non
 # 3 parts = v47 wala safe level (6 se flood badhta hai), delivery order sequential hi rahega.
 # v141: floor hata diya, default 2. Reset/Flood zyada aaye to Koyeb
 # env MULTI_PARTS=1 karke sabse safe mode chal sakta hai.
-MULTI_PARTS = max(2, min(8, int(os.environ.get("MULTI_PARTS", "3"))))  # v147: default 3, floor 2
+MULTI_PARTS = max(2, min(8, int(os.environ.get("MULTI_PARTS", "5"))))  # v152 VPS default 5  # v147: default 3, floor 2
 # v52: 10MB -> 1MB. 2026-10-28 logs me 5-9MB ke BIJZLI PDF (DC4) classic
 # path par ja rahe the, aur classic download_media HAR file par DC4 ko
 # naya auth-export karta hai -> ExportAuthorization FloodWait (121s...).
@@ -2159,7 +2161,7 @@ def _evict_media_sessions(user_client, dc_id=None):
 # code badalne ki zaroorat nahi. 1 = stock save_file (koi badlav nahi).
 # v141: default 3->2, connection par bojh kam. Zyada rukawat aaye to
 # env UPLOAD_WORKERS=1 (stock upload) kar dena.
-UPLOAD_WORKERS = max(1, min(4, int(os.environ.get("UPLOAD_WORKERS", "3"))))  # v147: default 3
+UPLOAD_WORKERS = max(1, min(4, int(os.environ.get("UPLOAD_WORKERS", "4"))))  # v152 VPS default 4  # v147: default 3
 _UPLOAD_PART_SIZE = 512 * 1024  # SaveBigFilePart ki part size (Kurigram jaisi)
 
 
@@ -2360,6 +2362,7 @@ async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, d
         downloaded = [0]
         start_time = time.time()
         last_update = [time.time()]
+        _last_log = [time.time()]  # v152: har 20s log line
         label = f"📥 Downloading • ID `{msg_id}`"
         f = open(dl_path, "wb")
         try:
@@ -2371,24 +2374,39 @@ async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, d
                 async def _fetch_part(p):
                     nonlocal session
                     offset = p * MULTI_CHUNK
-                    for attempt in range(3):
+                    for attempt in range(4):
                         try:
-                            r = await session.invoke(
-                                _raw.functions.upload.GetFile(
-                                    location=location, offset=offset,
-                                    limit=MULTI_CHUNK),
-                                retries=2,  # v141: andar ke 10 retry hi restart-toofaan the
-                                sleep_threshold=60)
+                            # v152: part par 60s timeout — hang hua part
+                            # poori wave ko rok deta tha, download ruka
+                            # lagta tha. Timeout = fresh session retry.
+                            r = await asyncio.wait_for(
+                                session.invoke(
+                                    _raw.functions.upload.GetFile(
+                                        location=location, offset=offset,
+                                        limit=MULTI_CHUNK),
+                                    retries=2,
+                                    sleep_threshold=60),
+                                timeout=60)
                             break
                         except FloodWait as e:
-                            if attempt == 2:
+                            if attempt == 3:
                                 raise
                             await asyncio.sleep(e.value + 1)
+                        except (asyncio.TimeoutError, TimeoutError):
+                            if attempt == 3:
+                                raise
+                            print(f"[STALL] part {p} msg {msg_id}: 60s "
+                                  f"timeout, fresh session se retry "
+                                  f"{attempt + 1}/3", flush=True)
+                            _evict_media_sessions(user_client, dc_id)
+                            await asyncio.sleep(2)
+                            session = await _get_media_session(
+                                user_client, dc_id)
                         except Exception as e:
                             # v94: ConnectionReset / BrokenPipe par turant
                             # fail mat karo — purani dead session hatao,
                             # 2s phir 5s ruk kar fresh session se retry.
-                            if not _is_net_reset_error(e) or attempt == 2:
+                            if not _is_net_reset_error(e) or attempt == 3:
                                 raise
                             _wave_parts[0] = 1  # v141: bache parts ek-ek karke
                             _wait = 2 if attempt == 0 else 5
@@ -2412,6 +2430,15 @@ async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, d
                     f.seek(p * MULTI_CHUNK)
                     f.write(data)
                     downloaded[0] += len(data)
+                if time.time() - _last_log[0] >= 20:
+                    _last_log[0] = time.time()
+                    _el = max(time.time() - start_time, 0.1)
+                    print(f"[DOWNLOAD] msg {msg_id}: "
+                          f"{downloaded[0] * 100 // max(file_size, 1)}% "
+                          f"({downloaded[0] / 1048576:.0f}/"
+                          f"{file_size / 1048576:.0f} MB, "
+                          f"{downloaded[0] / _el / 1048576:.1f} MB/s)",
+                          flush=True)
                 if prog_msg is not None:
                     try:
                         await progress_bar(
@@ -4771,6 +4798,7 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
 #   koi username set nahi -> private). Topics userbot se banenge
 #   (messages.CreateForumTopic, user account ko ye allowed hai).
 CLONE_STATES = {}  # uid -> {"step": "WAITING_LINK"}
+EXPORT_STATES = {}  # v151: uid -> True (/export ke baad link ka intezaar)
 CLONE_ACTIVE = {}  # uid -> asyncio.Event (cancel flag, /cancel se set hota hai)
 CLONE_SKIP = {}  # v136: uid -> set(topic_key) — user ne jin folders ko skip kiya
 CLONE_CUR_FOLDER = {}  # v136: uid -> (topic_key, folder_name) — abhi chal raha folder
@@ -6490,6 +6518,115 @@ async def run_fbatch(client, uid, src_chat, dest_chat, status_msg):
         FBATCH_ACTIVE.pop(uid, None)
 
 
+def _export_meta(m):
+    """v151: message se (kind, file_name, size) nikalo — halka, bina log spam."""
+    media = getattr(m, "media", None)
+    if not media:
+        if getattr(m, "text", None):
+            return ("text", (m.text or "")[:60].replace("\n", " "), 0)
+        return (None, None, 0)
+    kind = media.value if hasattr(media, "value") else str(media)
+    obj = getattr(m, kind, None)
+    name = getattr(obj, "file_name", None) if obj else None
+    size = getattr(obj, "file_size", 0) if obj else 0
+    if not name:
+        cap = getattr(m, "caption", None) or ""
+        name = cap[:60].replace("\n", " ") if cap else None
+    return (kind, name, size or 0)
+
+
+async def run_export(client, uid, src_chat, status_msg):
+    """v151: group/channel ki folder-wise txt list banao — bina kuch
+    download kiye. Pehle list dekho (kya hai, kitna GB hai), phir
+    decide karo kaunsa folder pehle nikalna hai."""
+    userbot = await get_userbot(uid)
+    if not userbot:
+        await message_reply(status_msg, "❌ Pehle `/login` karo — list tumhare account se padhi jayegi.")
+        return
+    try:
+        src = await userbot.get_chat(src_chat)
+        src_title = getattr(src, "title", None) or str(src_chat)
+    except Exception as e:
+        await message_reply(status_msg, f"❌ Source nahi khul raha: {e}")
+        return
+    try:
+        topics = await _clone_list_topics(userbot, src_chat)
+    except Exception:
+        topics = None
+    topic_titles = {tid: t for tid, t in (topics or [])}
+    _hi = None
+    try:
+        async for _m1 in userbot.get_chat_history(src_chat, limit=1):
+            _hi = _m1.id
+            break
+    except Exception:
+        _hi = None
+    if not _hi:
+        await message_reply(status_msg, "❌ History nahi mili — source check karo.")
+        return
+    await safe_edit(status_msg, f"🔍 **List ban rahi hai:** `{src_title}`\nScan ho raha hai, kuch download nahi hoga...")
+    _buckets = {}
+    _total_n = 0
+    _total_size = 0
+    _ws = 1
+    while _ws <= _hi:
+        _wids = list(range(_ws, min(_ws + 100, _hi + 1)))
+        try:
+            _res = await userbot.get_messages(src_chat, _wids)
+        except Exception as e:
+            print(f"[EXPORT] window fail @{_ws}: {e}", flush=True)
+            _ws += 100
+            continue
+        if _res is None:
+            _ws += 100
+            continue
+        if not isinstance(_res, list):
+            _res = [_res]
+        for _m in _res:
+            if not _m or getattr(_m, "empty", False):
+                continue
+            if getattr(_m, "service", None) is not None:
+                continue
+            _kind, _name, _size = _export_meta(_m)
+            if _kind is None:
+                continue
+            _tid = _clone_topic_key(_m)
+            _buckets.setdefault(_tid, []).append((_m.id, _kind, _name, _size))
+            _total_n += 1
+            _total_size += _size or 0
+        if _ws % 1000 == 1:
+            await safe_edit(status_msg, f"🔍 **List ban rahi hai:** `{src_title}`\nRead: `{min(_ws + 99, _hi)}` / `{_hi}` | Files: `{_total_n}`")
+        _ws += 100
+    _order = [1] + [tid for tid, _ in (topics or []) if tid != 1]
+    for _k in _buckets:
+        if _k not in _order:
+            _order.append(_k)
+    _lines = ["VILLAN BOT — Export List", f"Source: {src_title}",
+              f"Total files: {_total_n}",
+              f"Total size: {humanbytes(_total_size)}", ""]
+    for _k in _order:
+        _items = sorted(_buckets.get(_k, []))
+        if not _items:
+            continue
+        _fname = topic_titles.get(_k, "General") if _k != 1 else "General"
+        _fsize = sum(x[3] or 0 for x in _items)
+        _lines.append(f"📂 {_fname} — {len(_items)} files — {humanbytes(_fsize)}")
+        _lines.append("─" * 40)
+        for _mid, _kind, _name, _size in _items:
+            _lines.append(f"{_mid} | {_kind} | {_name or '-'} | {humanbytes(_size or 0)}")
+        _lines.append("")
+    import io as _io
+    _bio = _io.BytesIO(("\n".join(_lines)).encode("utf-8"))
+    _bio.name = "export-list.txt"
+    try:
+        await client.send_document(
+            uid, _bio,
+            caption=f"📋 **{src_title}**\nFiles: `{_total_n}` | Kul size: `{humanbytes(_total_size)}`\nFolder-wise poori list is txt me hai.")
+        await safe_edit(status_msg, "✅ List ban gayi — txt file upar bhej di hai.")
+    except Exception as e:
+        await message_reply(status_msg, f"❌ List bhejna fail: {e}")
+
+
 async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_start=None, range_end=None, dest_override=None, dest_title=None, mode_label="Clone", dest_channel=None):
     """Poora clone: topics nikalo -> naya private group -> same folders ->
     har folder ki saari messages (oldest-first) copy karo. Sequential, ek-ek karke.
@@ -6860,6 +6997,8 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                 print(f"[HEADER] pinned list fail: {e}", flush=True)
             # STEP 1: scan — folder-wise ID buckets (sirf IDs, halka)
             _buckets_ids = {}
+            _meta = {}
+            _prio = bool(get_settings(uid).get("priority_mode"))
             _scan_seen = 0
             _ws = _lo
             while _ws <= _hi and not cancel_event.is_set():
@@ -6876,6 +7015,8 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                     if not _m.media and not _m.text:
                         continue
                     _buckets_ids.setdefault(_tid, []).append(_m.id)
+                    if _prio:
+                        _meta[_m.id] = _export_meta(_m)
                     _scan_seen += 1
                 await safe_edit(status_msg,
                     f"🔍 **Folders scan ho rahe hain...**\n"
@@ -6886,11 +7027,29 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
             for _k in _buckets_ids:
                 if _k not in _order:
                     _order.append(_k)
+            if _prio:
+                # v151 priority: chhota folder pehle pura ho jaye
+                _order.sort(key=lambda _k: sum(
+                    (_meta.get(i, (None, None, 0))[2] or 0)
+                    for i in _buckets_ids.get(_k, [])))
+                print("[PRIORITY] mode ON — PDF/chhoti files pehle, "
+                      "badi video baad me", flush=True)
             # STEP 2: folder-by-folder — header + pin, phir files
             for _key in _order:
                 if cancel_event.is_set():
                     break
                 _fids = sorted(_buckets_ids.get(_key, []))
+                if _prio and _fids:
+                    def _rank(_i):
+                        _kind, _name, _size = _meta.get(_i, (None, None, 0))
+                        _nm = (_name or "").lower()
+                        if _kind == "text" or _nm.endswith(".pdf"):
+                            return (0, _size or 0)
+                        if _kind in ("document", "photo", "audio",
+                                     "voice", "sticker", "animation"):
+                            return (1, _size or 0)
+                        return (2, _size or 0)
+                    _fids.sort(key=_rank)
                 if not _fids:
                     continue
                 if _key in _skipset:
@@ -6943,7 +7102,11 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                         _cmsgs = [_cmsgs]
                     _cmsgs = [m for m in _cmsgs
                               if m and not getattr(m, "empty", False)]
-                    _cmsgs.sort(key=lambda mm: mm.id)
+                    if _prio:
+                        _pos = {v: i for i, v in enumerate(_chunk_ids)}
+                        _cmsgs.sort(key=lambda mm: _pos.get(mm.id, 0))
+                    else:
+                        _cmsgs.sort(key=lambda mm: mm.id)
                     if _cmsgs:
                         await _copy_buckets({_key: _cmsgs}, [_key])
                     await safe_edit(status_msg,
@@ -7558,6 +7721,49 @@ async def unpause_handler(client, message):
     PAUSED_USERS.discard(message.chat.id)
     _paused_save()  # v143
     await message.reply("▶️ Pause hata diya, kaam wahi se aage badhega.")
+
+
+@app.on_message(filters.command("export") & filters.private)
+async def export_handler(client, message):
+    """v151: /export — group/channel ki folder-wise txt list."""
+    if not await _has_joined(message.chat.id, force=True):
+        await _send_join_wall(message)
+        return
+    if not _is_allowed(message.chat.id):
+        await message.reply_text("⛔ Access denied.")
+        return
+    EXPORT_STATES[message.chat.id] = True
+    await message.reply_text(
+        "📋 **Export list**\n\nGroup/channel ka **link** bhejo — folder-wise "
+        "poori list ki txt file bana dunga, bina kuch download kiye.\n\n"
+        "**❌ Cancel:** `/cancel`",
+        parse_mode=enums.ParseMode.MARKDOWN)
+
+
+@app.on_message(filters.command("priority") & filters.private)
+async def priority_handler(client, message):
+    """v151: /priority on/off — pehle PDF/chhoti files, badi video baad me."""
+    uid = message.chat.id
+    _parts = (message.text or "").split()
+    _arg = _parts[1].lower() if len(_parts) > 1 else ""
+    _cur = bool(get_settings(uid).get("priority_mode"))
+    if _arg in ("on", "1", "yes"):
+        _new = True
+    elif _arg in ("off", "0", "no"):
+        _new = False
+    else:
+        _new = not _cur
+    update_setting(uid, "priority_mode", _new)
+    if _new:
+        await message.reply_text(
+            "⚡ **Priority mode ON**\n\nChannel me folder-wise nikalte time ab "
+            "pehle **PDF/notes aur chhoti files** jayengi, badi videos sabse "
+            "baad me. Chhota folder pehle pura hoga.\n\n"
+            "Band karne ke liye: `/priority off`")
+    else:
+        await message.reply_text(
+            "📂 **Priority mode OFF**\n\nAb files purane order me jayengi — "
+            "folder source wale order me, andar purani se nayi.")
 
 
 @app.on_message(filters.command("cancel") & filters.private)
@@ -8964,6 +9170,7 @@ DEFAULT_SETTINGS = {
     "pdf_wm": None,         # PDF watermark text
     "video_wm": None,       # video watermark text
     "upload_as_doc": False, # video ko document ki tarah bhejo
+    "priority_mode": False, # v151: pehle PDF/chhoti files, badi video baad me
 }
 
 
@@ -9572,6 +9779,20 @@ async def message_dispatcher(client, message):
     # Settings input flow (koi setting ka jawab aa raha ho)
     if user_id in SETTING_STATES:
         await handle_setting_input(client, message)
+        return
+
+    # v151: /export flow — link aate hi txt list banao
+    if user_id in EXPORT_STATES:
+        EXPORT_STATES.pop(user_id, None)
+        _esrc = _clone_parse_link(text)
+        if _esrc is None:
+            await message.reply_text(
+                "❌ **Invalid link!** Group/channel ka link bhejo "
+                "(jaise `https://t.me/c/1234567890` ya `@groupname`).")
+            return
+        status_msg = await message.reply_text(
+            "📋 **Export shuru** — list ban rahi hai...")
+        await run_export(client, user_id, _esrc, status_msg)
         return
 
     # Clone flow v72: (1) link -> (2) folder -> (3) range -> phir clone
@@ -10838,6 +11059,7 @@ async def main():
     print("👉 V148: FOLDER FIX — CreateForumTopic ab messages namespace se (Kurigram me channels me hai hi nahi, isliye har folder fail hokar General me ja raha tha)", flush=True)
     print("👉 V149: FOLDER HEADER — group se channel me pehle folder ka naam likhkar pin, phir us folder ki files (folder-by-folder systematic)", flush=True)
     print("👉 V150: SERVICE SKIP — group/folder bane wale service message aur deleted ID ab Failed nahi, Skipped gine jayenge", flush=True)
+    print("👉 V152: DOWNLOAD RUKNI NAHI — part timeout+fresh session retry, har 20s progress log, VPS defaults (5 parts/4 upload)", flush=True)
     if not OWNER_ID and SESSION_STRING:
         print("⚠️ OWNER_ID set nahi hai — owner userbot fallback BAND hai "
               "(strangers owner account par download na chala payen). Apni "
