@@ -534,7 +534,41 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # fallback ek saath GetFile nahi marenge), (5) GetFile/SaveBigFilePart
 # invoke retries 10->2, hamara apna retry upar hai hi, (6) reset
 # aate hi us file ke bache parts ek-ek karke (wave=1) aayenge.
-VERSION = "v141"
+# v142 (2026-12-12): user ne kal wale suggestion update karne ko
+# kaha. Is version me: (1) PUBLIC 100-FILE BATCH COPY — public batch
+# me poora 100 ka chunk ek hi forward call (drop_author, matlab
+# forward tag nahi, caption same) se jayega, jab caption/rename/
+# watermark setting na ho, pin-copy na ho, log-group copy na ho aur
+# chunk ke saare message maujud hon. Kuch bhi alag ho ya call fail
+# ho to purana ek-ek wala rasta hi chalega — file miss nahi hogi.
+# (2) SMART GAP — FloodWait aaye to public gap khud badhega, sahi
+# chale to dheere-dheere ghatega. (3) FAILED LIST — batch ke baad
+# fail hue IDs ki .txt file user ko milegi. (4) /pause aur /unpause
+# — chal raha batch/clone file ke beech me rukega, /unpause se wahi
+# se chalega. Live auto-copy, premium auto-activate aur SQLite is
+# version me NAHI hain — unke liye user ka faisla/payment detail
+# chahiye, bina uske aadha kaam nahi dala.
+# v143 (2026-12-12): v142 ki kamiya fix — (1) 100-file copy aadhi
+# jaye to jo ja chuki hain wo dedup-mark, duplicate nahi hongi;
+# pinned file aur log-group copy ke saath bhi chunk copy chalegi
+# (pin + log copy chunk ke baad ek-ek call me). Caption/rename/
+# watermark setting par ab bhi ek-ek wala rasta (forward se caption
+# badal hi nahi sakta). (2) Smart gap ab per-user hai aur private
+# batch ke gap me bhi judta hai. (3) /pause organize/arrange/fbatch
+# par bhi, aur pause restart ke baad bhi yaad rahega (file me save).
+# (4) Failed list clone ki bhi milegi. (5) Update broadcast default
+# OFF (chahiye to UPDATE_BROADCAST=1). (6) Backup restore: local
+# file corrupt ho to backup channel se wapas aayegi (pehle sirf
+# missing file aati thi).
+# v144 (2026-12-12): v143 ke chhote bug fix — (1) smart gap ab
+# ek-ek file wale raste par bhi: file me bahut der lagi (andar
+# FloodWait wait hua hoga) to gap badhega; clone me bhi smart gap
+# lagega. (2) /pause sendall/mkchannels par bhi; pause me background
+# download bhi rukega. (3) Failed list organize/arrange/fbatch ki
+# bhi. (4) Chunk copy ab 25-25 ke hisso me jayegi (connection toote
+# to duplicate ka risk sirf us chhote hisse tak) aur service message
+# (pin/join wale) chunk ko nahi girayenge — wo skip, baki copy.
+VERSION = "v144"
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
 # nahi aana chahiye, jaise v51 se pehle tha. v90 ne pehli file ka prefetch
 # download silent kiya tha, par prefetch fail hone par upload_one ka
@@ -727,7 +761,20 @@ async def _backup_restore_all():
     for fname, path in stores.items():
         try:
             if os.path.exists(path):
-                continue
+                # v143: local file hai par corrupt hai to backup se
+                # wapas lao (sessions encrypted hoti hai, use mat chhedo).
+                if fname == "sessions.json":
+                    continue
+                try:
+                    with open(path, encoding="utf-8") as _lf:
+                        json.load(_lf)
+                    continue  # sahi hai, restore ki zaroorat nahi
+                except Exception:
+                    print(f"backup restore: {fname} local corrupt hai, backup se la raha hun", flush=True)
+                    try:
+                        os.replace(path, path + ".corrupt-restore")
+                    except Exception:
+                        pass
             cap = _backup_caption(fname)
             latest = None
             async for m in user.get_chat_history(BACKUP_CHAT_ID, limit=100):
@@ -779,6 +826,78 @@ SETCHANNEL_STATES = {}  # v102: uid -> {"step": "WAITING_ID"}
 PUBLIC_STATES = {}  # v104: /public hata diya gaya (v101) — sirf state cleanup ke liye bacha hai
 _RC_PENDING = {}  # v129: uid -> [chat_id, ...] (/removecopyright copyright list, 1-click leave ke liye)
 ACTIVE_BATCHES = {}  # user_id -> asyncio.Event (cancel flag)
+PAUSED_USERS = set()  # v142: /pause wale users (batch/clone rukega)
+_PAUSED_LOADED = [False]
+_ADAPTIVE_GAPS = {}  # v143: uid -> extra gap (per-user, sabka alag)
+
+
+def _paused_file():
+    return os.path.join(DATA_DIR, "paused_users.json")
+
+
+def _paused_load():
+    if _PAUSED_LOADED[0]:
+        return
+    _PAUSED_LOADED[0] = True
+    try:
+        with open(_paused_file(), encoding="utf-8") as _f:
+            for _u in json.load(_f):
+                PAUSED_USERS.add(int(_u))
+    except Exception:
+        pass
+
+
+def _paused_save():
+    try:
+        _save_json(_paused_file(), sorted(PAUSED_USERS))
+    except Exception:
+        pass
+
+
+async def _wait_if_paused(uid, cancel_event=None):
+    """v142: user ne /pause kiya ho to file boundary par ruko.
+    /unpause ya /cancel aate hi aage badho."""
+    _paused_load()  # v143: restart ke baad wala pause bhi yaad rahe
+    while uid in PAUSED_USERS:
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        await asyncio.sleep(2)
+
+
+def _gap_extra(uid):
+    return _ADAPTIVE_GAPS.get(uid, 0.0)
+
+
+def _gap_flood(uid):
+    """v143: FloodWait aaya — sirf is user ka gap badhao (max +10s)."""
+    _ADAPTIVE_GAPS[uid] = min(_gap_extra(uid) * 2 + 1.0, 10.0)
+    print(f"[GAP] FloodWait — smart gap badha: +{_ADAPTIVE_GAPS[uid]:.1f}s", flush=True)
+
+
+def _gap_ok(uid):
+    """v143: file sahi gayi — is user ka gap dheere-dheere ghatao."""
+    if _gap_extra(uid) > 0:
+        _ADAPTIVE_GAPS[uid] = max(0.0, _gap_extra(uid) * 0.9 - 0.05)
+
+
+async def _send_failed_list(client, uid, failed_ids, src_chat):
+    """v142: fail hue IDs ki list file user ko bhejo."""
+    if not failed_ids:
+        return
+    try:
+        import io as _io
+        _txt = ("VILLAN BOT — Failed IDs\n"
+                f"Source: {src_chat}\n"
+                f"Total failed: {len(failed_ids)}\n\n"
+                + "\n".join(str(x) for x in failed_ids) + "\n")
+        _bio = _io.BytesIO(_txt.encode("utf-8"))
+        _bio.name = "failed-ids.txt"
+        await client.send_document(
+            uid, _bio,
+            caption=f"❌ {len(failed_ids)} file fail hui — IDs is list me hain. "
+                    "Sirf inhi ko dobara chalana ho to ye list kaam aayegi.")
+    except Exception as e:
+        print(f"[FAILED-LIST] bhejna fail: {e}", flush=True)
 LOGIN_STATES = {}  # user_id -> {"step", "phone", "phone_code_hash", "tmp"}
 USER_CLIENTS = {}  # user_id -> running pyrogram Client (per-user userbot)
 _OWNER_UB_STARTED = False
@@ -1266,6 +1385,7 @@ class BatchStats:
         self.done = 0
         self.ok = 0
         self.fail = 0
+        self.failed_ids = []  # v142
         self.start = time.time()
         self.lock = asyncio.Lock()
         self._last_status_update = 0
@@ -4131,6 +4251,7 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
                     or (not public_fast and _needs_file(s, info))
                 )
                 if needs_dl:
+                    await _wait_if_paused(owner_id)  # v144: pause me download bhi ruke
                     try:
                         await download_file(
                             fetch_client, info, prog_msg, stats, owner_id, client)
@@ -4168,9 +4289,85 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
                 )
                 cancel_event.set()
                 break
+            # v142/v144 PUBLIC BATCH COPY: 25-25 ke hisso me ek call.
+            # Service message skip, baki copy. Hissa fail ho to usi
+            # hisse ke liye purana ek-ek wala rasta (dedup se bachega).
+            _fwd_ids = [mid for mid in chunk
+                        if fetched and mid in fetched
+                        and (getattr(fetched[mid], "media", None)
+                             or getattr(fetched[mid], "text", None))]
+            if (public_fast and fetched and len(_fwd_ids) > 1
+                    and only_topic is None
+                    and not any(_dedup_seen(_dedup_k, mid) for mid in _fwd_ids)):
+                _s142 = get_settings(owner_id)
+                _plain142 = not any([
+                    _s142.get("rename_tag"), _s142.get("caption"),
+                    _s142.get("replace_words"), _s142.get("remove_words"),
+                    _s142.get("pdf_wm"), _s142.get("video_wm"),
+                    _s142.get("upload_as_doc")])
+                if _plain142:
+                    await _wait_if_paused(owner_id, cancel_event)
+                    _chunk_done = True
+                    _sent_all = []
+                    for _sub_start in range(0, len(_fwd_ids), 25):
+                        _sub = _fwd_ids[_sub_start:_sub_start + 25]
+                        try:
+                            _sent142 = await client.forward_messages(
+                                dest_chat, src_chat, list(_sub),
+                                drop_author=True)
+                            _n142 = len(_sent142) if isinstance(_sent142, list) else 1
+                            for _m142 in _sub[:_n142]:
+                                _dedup_mark(_dedup_k, _m142)
+                            if isinstance(_sent142, list):
+                                _sent_all.extend(_sent142[:_n142])
+                            if _n142 < len(_sub):
+                                print(f"[PUBLIC] v144 batch copy aadhi ({_n142}/{len(_sub)}), bachi ek-ek jayengi", flush=True)
+                                _chunk_done = False
+                                break
+                        except FloodWait as _e142:
+                            _gap_flood(owner_id)
+                            print(f"[PUBLIC] v144 batch copy FloodWait {_e142.value}s, ek-ek wala rasta chalega", flush=True)
+                            _chunk_done = False
+                            break
+                        except Exception as _e142:
+                            print(f"[PUBLIC] v144 batch copy fail ({_e142}), ek-ek wala rasta chalega", flush=True)
+                            _chunk_done = False
+                            break
+                    if _chunk_done:
+                        _svc_n = len(chunk) - len(_fwd_ids)
+                        print(f"[PUBLIC] v144 batch copy: {len(_fwd_ids)} file gayi"
+                              + (f", {_svc_n} service skip" if _svc_n else ""), flush=True)
+                        async with stats.lock:
+                            stats.done += len(chunk)
+                            stats.ok += len(_fwd_ids)
+                        _skipped_n += _svc_n
+                        for _m142 in chunk:
+                            _dedup_mark(_dedup_k, _m142)
+                        try:
+                            _sent_ids142 = [getattr(_x, "id", None) for _x in _sent_all]
+                            for _src142, _dst142 in zip(_fwd_ids, _sent_ids142):
+                                if _src142 in _pinned_ids and isinstance(_dst142, int):
+                                    if await _pin_delivered(fetch_client, client, dest_chat, _dst142):
+                                        _pinned_n += 1
+                            if topic_id and LOG_GROUP_ID and _sent_ids142:
+                                await client.forward_messages(
+                                    LOG_GROUP_ID, dest_chat, _sent_ids142,
+                                    drop_author=True,
+                                    message_thread_id=topic_id)
+                        except Exception as _e142b:
+                            print(f"[PUBLIC] v144 pin/log copy fail: {_e142b}", flush=True)
+                        _batch_save_progress(owner_id, src_chat, start_id,
+                                             end_id, chunk[-1], public_fast)
+                        await _update_batch_status(status_msg, stats, force=True)
+                        _gap_ok(owner_id)
+                        i += len(chunk)
+                        if i < len(ids):
+                            await asyncio.sleep(PUBLIC_GAP + _gap_extra(owner_id))
+                        continue
             for ci, mid in enumerate(chunk):
                 if cancel_event.is_set():
                     break
+                await _wait_if_paused(owner_id, cancel_event)  # v142 /pause
                 # v139: ye ID pehle isi src->dest par copy ho chuka hai
                 # to dobara copy mat karo (duplicate rokna).
                 if _dedup_seen(_dedup_k, mid):
@@ -4265,6 +4462,7 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
                     async with stats.lock:
                         stats.done += 1
                         stats.fail += 1
+                        stats.failed_ids.append(mid)  # v142
                     _batch_save_progress(owner_id, src_chat, start_id, end_id, mid, public_fast)
                     await _update_batch_status(status_msg, stats)
                     continue
@@ -4350,10 +4548,17 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
                 # v96: ye file source me pinned thi ya nahi — upload_one ko batao.
                 if isinstance(info, dict):
                     info["pinned"] = mid in _pinned_ids
+                _t144 = time.time()
                 ok_one = await upload_one(
                     client, fetch_client, owner_id, dest_chat, topic_id,
                     status_msg, info, stats, prog_msg,
                     fast_only=public_fast, dest_prog_msg=dest_prog_msg)
+                # v144: ek file me 25s se zyada laga matlab andar
+                # FloodWait wait hua hoga — smart gap badhao. Badi
+                # file download me bhi der lagti hai, isliye sirf
+                # public/instant raste par ye andaza chalega.
+                if public_fast and (time.time() - _t144) > 25:
+                    _gap_flood(owner_id)
                 # Memory: inline-prepared file ka holder ab zaroorat nahi
                 if 'holder' in locals():
                     _drop_holder(holders, holder)
@@ -4366,6 +4571,7 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
                 if ok_one:
                     _dedup_mark(_dedup_k, mid)  # v139
                 if not ok_one:
+                    stats.failed_ids.append(mid)  # v142
                     print(f"[BATCH FAIL] msg {mid}: upload_one False (reason upar wali fail line me hai)", flush=True)
                 if isinstance(info, dict) and info.get("pinned_done"):
                     _pinned_n += 1
@@ -4395,15 +4601,16 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
                                 await asyncio.sleep(1)
                                 _left -= 1
                         else:
-                            gap = FAST_GAP if (
+                            gap = (FAST_GAP if (
                                 isinstance(info, dict) and info.get("delivered_fast")
-                            ) else SLOW_GAP
+                            ) else SLOW_GAP) + _gap_extra(owner_id)  # v143
                             await asyncio.sleep(gap)
                     else:
                         # v140: public direct copy ke baad sirf
                         # PUBLIC_GAP (0.5s), pehle 2s lagta tha.
                         if isinstance(info, dict) and info.get("delivered_fast"):
-                            gap = PUBLIC_GAP if public_fast else FAST_GAP
+                            gap = (PUBLIC_GAP if public_fast else FAST_GAP) + _gap_extra(owner_id)
+                            _gap_ok(owner_id)  # v143
                         else:
                             gap = SLOW_GAP
                         await asyncio.sleep(gap)
@@ -4473,6 +4680,7 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
         if _pinned_n:
             _done_text += f"\n📌 Pinned copy hue: `{_pinned_n}`"
         await safe_edit(status_msg, _done_text)
+    await _send_failed_list(client, owner_id, stats.failed_ids, src_chat)  # v142
 
 
 
@@ -4918,6 +5126,7 @@ async def _run_mkchannels_inner(client, uid, usernames, status_msg, _ev, title=N
         bot_id = None
         bot_username = None
     for i, username in enumerate(usernames):
+        await _wait_if_paused(uid, _ev)  # v144 /pause
         if _ev.is_set():
             failed.append((username, "cancel kar diya gaya"))
             # Baaki ke username bhi cancel hi samjho, loop se bahar
@@ -5124,6 +5333,7 @@ async def run_sendall(client, uid, source_msg, status_msg):
     _should_pin = bool(_pin_src_id and _pin_src_id in _pinned_ids)
     _pinned_n = 0
     for ch in channels:
+        await _wait_if_paused(uid)  # v144 /pause
         dest = ch.get("chat_id")
         uname = ch.get("username", "?")
         if not dest:
@@ -5328,6 +5538,7 @@ async def _run_sendallrange_inner(client, uid, src_chat, start_id, end_id, statu
     bot_sends = 0
     cancelled = False
     for m in usable:
+        await _wait_if_paused(uid, _ev)  # v144 /pause
         if _ev.is_set():
             cancelled = True
             break
@@ -5578,6 +5789,7 @@ async def run_organize(client, uid, src_chat, status_msg):
                         f"Items: `{total}` — folders bana raha hun (copy, delete nahi)...")
         dest_peer = await userbot.resolve_peer(src_chat)
         copied = failed = skipped = 0
+        _failed_ids = []  # v144
         folder_report = []
         for key in sorted(buckets.keys()):
             if cancel_event.is_set():
@@ -5606,6 +5818,7 @@ async def run_organize(client, uid, src_chat, status_msg):
             for m in reversed(b["msgs"]):  # oldest-first = folder ke andar sahi order
                 if cancel_event.is_set():
                     break
+                await _wait_if_paused(uid, cancel_event)  # v143 /pause
                 if not m.media and not m.text:
                     skipped += 1
                     continue
@@ -5628,6 +5841,7 @@ async def run_organize(client, uid, src_chat, status_msg):
                     else:
                         failed += 1
                         f_failed += 1
+                        _failed_ids.append(m.id)  # v144
                     continue
                 if info.get("kind") == "text":
                     if await _clone_send_text(userbot, dest_peer, dest_tid, info["text"]):
@@ -5636,11 +5850,13 @@ async def run_organize(client, uid, src_chat, status_msg):
                     else:
                         failed += 1
                         f_failed += 1
+                        _failed_ids.append(m.id)  # v144
                     continue
                 fp = await download_file(userbot, info, None, None, uid, client)
                 if not fp:
                     failed += 1
                     f_failed += 1
+                    _failed_ids.append(m.id)  # v144
                     if info.get("tmpdir"):
                         shutil.rmtree(info["tmpdir"], ignore_errors=True)
                     continue
@@ -5655,6 +5871,7 @@ async def run_organize(client, uid, src_chat, status_msg):
                 else:
                     failed += 1
                     f_failed += 1
+                    _failed_ids.append(m.id)  # v144
                 await asyncio.sleep(2)
             folder_report.append(f"• {tname}: ✅ {f_copied} | ❌ {f_failed}")
             if cancel_event.is_set():
@@ -5670,6 +5887,7 @@ async def run_organize(client, uid, src_chat, status_msg):
         if cancel_event.is_set():
             done_text = "🛑 **Organize stopped.**\n" + done_text
         await finish_status(status_msg, done_text)
+        await _send_failed_list(client, uid, _failed_ids, src_chat)  # v144
     finally:
         ORGANIZE_ACTIVE.pop(uid, None)
 
@@ -5789,6 +6007,7 @@ async def run_arrange(client, uid, src_chat, dest_chat, status_msg):
                         f"Items: `{total}` — dest me folders bana raha hun...")
         dest_peer = await userbot.resolve_peer(dest_chat)
         copied = failed = skipped = 0
+        _failed_ids = []  # v144
         folder_report = []
         for key in sorted(buckets.keys()):
             if cancel_event.is_set():
@@ -5816,6 +6035,7 @@ async def run_arrange(client, uid, src_chat, dest_chat, status_msg):
             for m in reversed(b["msgs"]):  # oldest-first = sequencewise
                 if cancel_event.is_set():
                     break
+                await _wait_if_paused(uid, cancel_event)  # v143 /pause
                 if not m.media and not m.text:
                     skipped += 1
                     continue
@@ -5838,6 +6058,7 @@ async def run_arrange(client, uid, src_chat, dest_chat, status_msg):
                     else:
                         failed += 1
                         f_failed += 1
+                        _failed_ids.append(m.id)  # v144
                     continue
                 if info.get("kind") == "text":
                     if await _clone_send_text(userbot, dest_peer, dest_tid, info["text"]):
@@ -5846,11 +6067,13 @@ async def run_arrange(client, uid, src_chat, dest_chat, status_msg):
                     else:
                         failed += 1
                         f_failed += 1
+                        _failed_ids.append(m.id)  # v144
                     continue
                 fp = await download_file(userbot, info, None, None, uid, client)
                 if not fp:
                     failed += 1
                     f_failed += 1
+                    _failed_ids.append(m.id)  # v144
                     if info.get("tmpdir"):
                         shutil.rmtree(info["tmpdir"], ignore_errors=True)
                     continue
@@ -5865,6 +6088,7 @@ async def run_arrange(client, uid, src_chat, dest_chat, status_msg):
                 else:
                     failed += 1
                     f_failed += 1
+                    _failed_ids.append(m.id)  # v144
                 await asyncio.sleep(2)
             folder_report.append(f"• {tname}: ✅ {f_copied} | ❌ {f_failed}")
             if cancel_event.is_set():
@@ -5891,6 +6115,7 @@ async def run_arrange(client, uid, src_chat, dest_chat, status_msg):
         if cancel_event.is_set():
             done_text = "🛑 **Arrange stopped.**\n" + done_text
         await finish_status(status_msg, done_text)
+        await _send_failed_list(client, uid, _failed_ids, src_chat)  # v144
     finally:
         ARRANGE_ACTIVE.pop(uid, None)
 
@@ -6024,6 +6249,7 @@ async def run_fbatch(client, uid, src_chat, dest_chat, status_msg):
         _pinned_ids = await _get_pinned_ids(userbot, src_chat)
         _pinned_n = 0
         copied = failed = skipped = 0
+        _failed_ids = []  # v144
         folder_report = []
         for key in sorted(buckets.keys()):
             if cancel_event.is_set():
@@ -6048,6 +6274,7 @@ async def run_fbatch(client, uid, src_chat, dest_chat, status_msg):
             for m in reversed(b["msgs"]):
                 if cancel_event.is_set():
                     break
+                await _wait_if_paused(uid, cancel_event)  # v143 /pause
                 if not m.media and not m.text:
                     skipped += 1
                     continue
@@ -6070,6 +6297,7 @@ async def run_fbatch(client, uid, src_chat, dest_chat, status_msg):
                     else:
                         failed += 1
                         f_failed += 1
+                        _failed_ids.append(m.id)  # v144
                     continue
                 if info.get("kind") == "text":
                     sent = False
@@ -6095,6 +6323,7 @@ async def run_fbatch(client, uid, src_chat, dest_chat, status_msg):
                     else:
                         failed += 1
                         f_failed += 1
+                        _failed_ids.append(m.id)  # v144
                     continue
                 prog_msg = None
                 try:
@@ -6106,6 +6335,7 @@ async def run_fbatch(client, uid, src_chat, dest_chat, status_msg):
                 if not fp:
                     failed += 1
                     f_failed += 1
+                    _failed_ids.append(m.id)  # v144
                     if prog_msg:
                         try:
                             await safe_edit(prog_msg, f"❌ Download fail • ID `{m.id}`")
@@ -6149,6 +6379,7 @@ async def run_fbatch(client, uid, src_chat, dest_chat, status_msg):
                 else:
                     failed += 1
                     f_failed += 1
+                    _failed_ids.append(m.id)  # v144
                     if prog_msg:
                         try:
                             await safe_edit(prog_msg, f"❌ Upload fail • ID `{m.id}`")
@@ -6183,6 +6414,7 @@ async def run_fbatch(client, uid, src_chat, dest_chat, status_msg):
         if cancel_event.is_set():
             done_text = "🛑 **Fbatch stopped.**\n" + done_text
         await finish_status(status_msg, done_text)
+        await _send_failed_list(client, uid, _failed_ids, src_chat)  # v144
     finally:
         FBATCH_ACTIVE.pop(uid, None)
 
@@ -6315,6 +6547,7 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
         _pinned_ids = await _get_pinned_ids(userbot, src_chat)
         _pinned_n = 0
         copied = failed = skipped = 0
+        _failed_ids = []  # v143
         # v109: dest topic card ke counts ke liye BatchStats.
         _cstats = BatchStats(_total_ids)
         _dprog = None  # v109: dest topic ka per-file progress card
@@ -6387,6 +6620,9 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                 for _fi, m in enumerate(_folder_msgs, 1):
                     if cancel_event.is_set():
                         break
+                    await _wait_if_paused(uid, cancel_event)  # v142 /pause
+                    if _gap_extra(uid):  # v144: clone me bhi smart gap
+                        await asyncio.sleep(min(_gap_extra(uid), 3.0))
                     if key in _skipset:
                         # v136: user ne ye folder skip kar diya — is
                         # folder ke bache hue messages skipped gino
@@ -6414,6 +6650,7 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                                     _pinned_n += 1
                         else:
                             failed += 1
+                            _failed_ids.append(m.id)  # v143
                         continue
                     # v138: per-file status ab bot ke DM (status_msg) par
                     # NAHI jayega — sirf destination folder ke card par
@@ -6450,6 +6687,7 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                     if not ok:
                         if info.get("kind") == "too_big":
                             failed += 1
+                            _failed_ids.append(m.id)  # v143
                             if _dprog is not None:
                                 try:
                                     await safe_edit(_dprog, f"❌ Bahut badi file, direct bhi nahi gayi • ID `{m.id}`")
@@ -6459,6 +6697,7 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                         fp = await download_file(userbot, info, _dprog, _cstats, uid, client, _dmprog)
                         if not fp:
                             failed += 1
+                            _failed_ids.append(m.id)  # v143
                             if _dprog is not None:
                                 try:
                                     await safe_edit(_dprog, f"❌ Download fail • ID `{m.id}`")
@@ -6493,6 +6732,7 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                                 _pinned_n += 1
                     else:
                         failed += 1
+                        _failed_ids.append(m.id)  # v143
                         if _dprog is not None:
                             try:
                                 await safe_edit(_dprog, f"❌ Upload fail • ID `{m.id}`")
@@ -6605,6 +6845,7 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
         if cancel_event.is_set():
             done_text = "🛑 **Clone stopped.**\n" + done_text
         await finish_status(status_msg, done_text)
+        await _send_failed_list(client, uid, _failed_ids, src_chat)  # v143/v144
     finally:
         _dedup_flush()  # v139
         CLONE_ACTIVE.pop(uid, None)
@@ -7097,6 +7338,23 @@ async def start_handler(client, message):
 async def resume_start_handler(client, message):
     print(f"⚡ Processing /resume for user {message.chat.id}", flush=True)
     await _handle_resume(client, message.chat.id, message)
+
+
+@app.on_message(filters.command("pause") & filters.private)
+async def pause_handler(client, message):
+    """v142: chal raha batch/clone file boundary par ruk jayega."""
+    _paused_load()
+    PAUSED_USERS.add(message.chat.id)
+    _paused_save()  # v143
+    await message.reply("⏸️ Pause ho gaya. Chal rahi file khatam karke batch/clone ruk jayega.\nWapas chalane ke liye `/unpause` likho.")
+
+
+@app.on_message(filters.command("unpause") & filters.private)
+async def unpause_handler(client, message):
+    _paused_load()
+    PAUSED_USERS.discard(message.chat.id)
+    _paused_save()  # v143
+    await message.reply("▶️ Pause hata diya, kaam wahi se aage badhega.")
 
 
 @app.on_message(filters.command("cancel") & filters.private)
@@ -10094,7 +10352,9 @@ async def message_dispatcher(client, message):
 # Gap: users ke beech itne second ka gap (default 1s) taaki broadcast se
 # FloodWait na lage. Ye background task me chalta hai, bot start hone me
 # ya chal rahe batch me der nahi karta.
-UPDATE_BROADCAST = os.environ.get("UPDATE_BROADCAST", "1").strip() != "0"
+# v143: default OFF — har redeploy par sab users ko message spam tha.
+# Chahiye to Koyeb env UPDATE_BROADCAST=1 set karo.
+UPDATE_BROADCAST = os.environ.get("UPDATE_BROADCAST", "0").strip() == "1"
 # v77: User ne bola deploy ke baad wala lamba broadcast BAND karo, sirf
 # chhota "NEW UPDATE ADDED" message bhejo. Isliye UPDATE_NOTES ab bheja
 # nahi jata — ye sirf code me record ke liye pada hai, broadcast me sirf
@@ -10334,6 +10594,9 @@ async def main():
     print("👉 V139: AUDIT FIX — version-pin, log-group default band, atomic+encrypted data, env check, 2GB+ direct, duplicate-copy record, card 3s", flush=True)
     print(f"👉 V140: PUBLIC FAST WAPAS — public channel ID se bhi auto-detect, per-file card band, gap {PUBLIC_GAP}s", flush=True)
     print(f"👉 V141: BATCH Atakna FIX — connection toofaan band, MULTI_PARTS={MULTI_PARTS}, UPLOAD_WORKERS={UPLOAD_WORKERS}, ek time par ek download", flush=True)
+    print("👉 V142: PUBLIC 100-FILE BATCH COPY + smart gap + failed list + /pause /unpause", flush=True)
+    print("👉 V143: chunk duplicate fix + per-user smart gap + pause har jagah/yaad rahe + clone failed list + broadcast default OFF", flush=True)
+    print("👉 V144: smart gap har raste par + pause sendall/mkchannels + failed list sab jagah + chunk 25-25 me, service skip", flush=True)
     if not OWNER_ID and SESSION_STRING:
         print("⚠️ OWNER_ID set nahi hai — owner userbot fallback BAND hai "
               "(strangers owner account par download na chala payen). Apni "
