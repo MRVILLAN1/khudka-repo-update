@@ -578,7 +578,11 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # bolkar ruk jata tha. Ab batch ka task yaad rakha jata hai,
 # /cancel use turant rokta hai, aur resume purane ruke hue batch
 # ka intezaar karke khud saaf kar deta hai.
-VERSION = "v146"
+# v147 (2026-12-12): speed wapas v140 jaisi — MULTI_PARTS aur
+# UPLOAD_WORKERS default 2 se 3. MULTI_PARTS ka floor 2 hai, taaki
+# purana env MULTI_PARTS=1 speed ko 2.5 MB/s par na rok de; poori
+# speed ke liye env me MULTI_PARTS=3 set karo ya env hata do.
+VERSION = "v147"
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
 # nahi aana chahiye, jaise v51 se pehle tha. v90 ne pehli file ka prefetch
 # download silent kiya tha, par prefetch fail hone par upload_one ka
@@ -2074,7 +2078,7 @@ async def download_file_classic(user_client, info, prog_msg, stats=None, uid=Non
 # 3 parts = v47 wala safe level (6 se flood badhta hai), delivery order sequential hi rahega.
 # v141: floor hata diya, default 2. Reset/Flood zyada aaye to Koyeb
 # env MULTI_PARTS=1 karke sabse safe mode chal sakta hai.
-MULTI_PARTS = max(1, min(8, int(os.environ.get("MULTI_PARTS", "2"))))
+MULTI_PARTS = max(2, min(8, int(os.environ.get("MULTI_PARTS", "3"))))  # v147: default 3, floor 2
 # v52: 10MB -> 1MB. 2026-10-28 logs me 5-9MB ke BIJZLI PDF (DC4) classic
 # path par ja rahe the, aur classic download_media HAR file par DC4 ko
 # naya auth-export karta hai -> ExportAuthorization FloodWait (121s...).
@@ -2149,7 +2153,7 @@ def _evict_media_sessions(user_client, dc_id=None):
 # code badalne ki zaroorat nahi. 1 = stock save_file (koi badlav nahi).
 # v141: default 3->2, connection par bojh kam. Zyada rukawat aaye to
 # env UPLOAD_WORKERS=1 (stock upload) kar dena.
-UPLOAD_WORKERS = max(1, min(4, int(os.environ.get("UPLOAD_WORKERS", "2"))))
+UPLOAD_WORKERS = max(1, min(4, int(os.environ.get("UPLOAD_WORKERS", "3"))))  # v147: default 3
 _UPLOAD_PART_SIZE = 512 * 1024  # SaveBigFilePart ki part size (Kurigram jaisi)
 
 
@@ -10638,6 +10642,7 @@ async def main():
     print("👉 V144: smart gap har raste par + pause sendall/mkchannels + failed list sab jagah + chunk 25-25 me, service skip", flush=True)
     print("👉 V145: GetForumTopics bug fix (messages.GetForumTopics, peer param) — folder list ab chalegi", flush=True)
     print("👉 V146: /cancel turant rokega (badi file ke beech me bhi), resume purana ruka batch saaf karke chalega", flush=True)
+    print(f"👉 V147: SPEED WAPAS — MULTI_PARTS={MULTI_PARTS}, UPLOAD_WORKERS={UPLOAD_WORKERS} (v140 jaisi setting)", flush=True)
     if not OWNER_ID and SESSION_STRING:
         print("⚠️ OWNER_ID set nahi hai — owner userbot fallback BAND hai "
               "(strangers owner account par download na chala payen). Apni "
