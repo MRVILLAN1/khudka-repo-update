@@ -568,7 +568,11 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # bhi. (4) Chunk copy ab 25-25 ke hisso me jayegi (connection toote
 # to duplicate ka risk sirf us chhote hisse tak) aur service message
 # (pin/join wale) chunk ko nahi girayenge — wo skip, baki copy.
-VERSION = "v144"
+# v145 (2026-12-12): live log me bug mila — Kurigram me
+# GetForumTopics channels me nahi, messages me hai, aur param ka
+# naam channel nahi peer hai. Isi liye folder/topic list fail ho
+# rahi thi ("topics list fail"). Dono jagah theek kiya.
+VERSION = "v145"
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
 # nahi aana chahiye, jaise v51 se pehle tha. v90 ne pehli file ka prefetch
 # download silent kiya tha, par prefetch fail hone par upload_one ka
@@ -2893,8 +2897,8 @@ async def _find_topic_id(client, channel, title):
     from pyrogram import raw
     for query in (title, ""):
         try:
-            res = await client.invoke(raw.functions.channels.GetForumTopics(
-                channel=channel, offset_date=0, offset_id=0,
+            res = await client.invoke(raw.functions.messages.GetForumTopics(
+                peer=channel, offset_date=0, offset_id=0,
                 offset_topic=0, limit=100, q=query))
             for t in res.topics:
                 # Exact match ya uid/title ka partial match
@@ -4748,8 +4752,8 @@ async def _clone_list_topics(userbot, src_chat):
     topics = []
     offset_date, offset_id, offset_topic = 0, 0, 0
     for _page in range(10):  # max 1000 topics, usse zyada ka group rare hai
-        res = await userbot.invoke(raw.functions.channels.GetForumTopics(
-            channel=peer, offset_date=offset_date, offset_id=offset_id,
+        res = await userbot.invoke(raw.functions.messages.GetForumTopics(
+            peer=peer, offset_date=offset_date, offset_id=offset_id,
             offset_topic=offset_topic, limit=100))
         batch = []
         for t in res.topics:
@@ -10597,6 +10601,7 @@ async def main():
     print("👉 V142: PUBLIC 100-FILE BATCH COPY + smart gap + failed list + /pause /unpause", flush=True)
     print("👉 V143: chunk duplicate fix + per-user smart gap + pause har jagah/yaad rahe + clone failed list + broadcast default OFF", flush=True)
     print("👉 V144: smart gap har raste par + pause sendall/mkchannels + failed list sab jagah + chunk 25-25 me, service skip", flush=True)
+    print("👉 V145: GetForumTopics bug fix (messages.GetForumTopics, peer param) — folder list ab chalegi", flush=True)
     if not OWNER_ID and SESSION_STRING:
         print("⚠️ OWNER_ID set nahi hai — owner userbot fallback BAND hai "
               "(strangers owner account par download na chala payen). Apni "
