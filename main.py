@@ -582,7 +582,7 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # UPLOAD_WORKERS default 2 se 3. MULTI_PARTS ka floor 2 hai, taaki
 # purana env MULTI_PARTS=1 speed ko 2.5 MB/s par na rok de; poori
 # speed ke liye env me MULTI_PARTS=3 set karo ya env hata do.
-VERSION = "v147"
+VERSION = "v150"
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
 # nahi aana chahiye, jaise v51 se pehle tha. v90 ne pehli file ka prefetch
 # download silent kiya tha, par prefetch fail hone par upload_one ka
@@ -1773,8 +1773,9 @@ async def fetch_one(user_client, src_chat, msg_id, preloaded=None):
         print(f"[BATCH FAIL] msg {msg_id}: OFFLINE (userbot/login session nahi hai)", flush=True)
         return "OFFLINE"
     if preloaded == "MISSING":
-        print(f"[BATCH FAIL] msg {msg_id}: MISSING (source me delete/khaali/invalid ID hai)", flush=True)
-        return None
+        # v150: deleted/khaali ID fail nahi, skipped hai
+        print(f"[SKIP] msg {msg_id}: MISSING (source me delete/khaali/invalid ID hai)", flush=True)
+        return "MISSING"
     if preloaded is not None:
         target_msg = preloaded
     else:
@@ -1785,8 +1786,8 @@ async def fetch_one(user_client, src_chat, msg_id, preloaded=None):
             try:
                 target_msg = await _fetch_with_warmup(user_client, src_chat, msg_id)
                 if not target_msg or target_msg.empty:
-                    print(f"[BATCH FAIL] msg {msg_id}: EMPTY (source me message khaali ya nahi mila)", flush=True)
-                    return None
+                    print(f"[SKIP] msg {msg_id}: EMPTY (source me message khaali ya nahi mila)", flush=True)
+                    return "MISSING"
                 break  # success, exit retry loop
             except FloodWait as e:
                 wait = e.value + 1
@@ -1816,6 +1817,11 @@ async def fetch_one(user_client, src_chat, msg_id, preloaded=None):
             # All 3 attempts failed
             print(f"Fetch failed after 3 attempts on {msg_id}: {last_err}", flush=True)
             return None
+    if getattr(target_msg, "service", None) is not None:
+        # v150: service message me video hota hi nahi (group bana,
+        # folder bana, pin hua type) — fail ginna galat tha, skipped hai.
+        print(f"[SKIP] msg {msg_id}: service message hai, video nahi — skipped", flush=True)
+        return "SERVICE"
     _info = _info_from_msg(target_msg, msg_id)
     if _info is None:
         # High-level Pyrogram parser se text/caption na mile to Raw API se
@@ -2801,7 +2807,12 @@ async def _raw_send_to_topic(client, peer, topic_id, kind, file_id=None,
         if file_id:
             # file_id se InputMedia banao
             fid = FileId.decode(file_id)
-            if fid.file_type in (FileType.PHOTO, FileType.PROFILE_PHOTO):
+            if fid.file_type == FileType.PROFILE_PHOTO:
+                # v150: profile-photo file_id direct photo ki tarah nahi
+                # jata (PROFILE_PHOTO error aata tha) — fallback
+                # download+upload apne aap chalega.
+                return False
+            if fid.file_type == FileType.PHOTO:
                 media = raw.types.InputMediaPhoto(
                     id=raw.types.InputPhoto(
                         id=fid.media_id,
@@ -2888,7 +2899,7 @@ async def _raw_send_to_topic(client, peer, topic_id, kind, file_id=None,
             message=cap_text,
             entities=cap_entities,
             random_id=_rand.randint(1, 2**63 - 1),
-            reply_to=raw.types.InputReplyToMessage(reply_to_msg_id=int(topic_id), top_msg_id=int(topic_id)),
+            reply_to=(raw.types.InputReplyToMessage(reply_to_msg_id=int(topic_id), top_msg_id=int(topic_id)) if topic_id else None),
         ))
         # v95: bheje gaye message ki id wapas do (pin copy ke liye).
         # Callers sirf truthiness check karte hain, isliye id (int) bhi
@@ -3905,8 +3916,9 @@ def _dest_kind_question():
         "📂 **Destination kya banau?**\n\n"
         "• 📂 **Group** — naya group banega, **folderwise** copy hoga "
         "(folders banege, har folder ki files usi folder me)\n"
-        "• 📢 **Channel** — naya channel banega, saari files **flat** "
-        "ek hi jagah jayengi (channel me folders nahi hote — sab mix)\n\n"
+        "• 📢 **Channel** — naya channel banega, har folder ka **naam "
+        "pehle likhkar pin** hoga, phir us folder ki files jayengi "
+        "(folderwise hi rahega, mix nahi hoga)\n\n"
         "Chuno 👇"
     )
 
@@ -3914,7 +3926,7 @@ def _dest_kind_question():
 def _dest_kind_kb():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📂 Group (folderwise)", callback_data="destkind_group"),
-         InlineKeyboardButton("📢 Channel (flat)", callback_data="destkind_channel")],
+         InlineKeyboardButton("📢 Channel (folder naam pin)", callback_data="destkind_channel")],
     ])
 
 
@@ -4166,6 +4178,16 @@ async def _resume_dest_choice(client, query, choice):
         uid,
         f"🔥 𝐏𝐑𝐎 𝐓𝐔𝐑𝐁𝐎 𝐓𝐑𝐀𝐍𝐒𝐅𝐄𝐑 𝐏𝐈𝐏𝐄𝐋𝐈𝐍𝐄 🔥\nBatch started — `{ctx.get('total', 0)}` items.{_auto_line}"
     )
+    if ctx.get("is_group"):
+        # v149: group -> channel folder-header mode
+        _fold149 = ctx.get("folder_name")
+        if (_fold149 or "").lower() in ("all", "sab", "all folders"):
+            _fold149 = None
+        await run_clone(client, uid, _src, status_msg,
+                        only_topic=_fold149, range_start=ctx["start"],
+                        range_end=ctx["end"], dest_channel=_dest_override,
+                        dest_title=_auto_title, mode_label="Extract")
+        return
     await run_batch(client, uid, _src, ctx["start"], ctx["end"], status_msg,
                     public_fast=ctx.get("is_pub", False),
                     only_topic=ctx.get("only_topic"),
@@ -4490,6 +4512,15 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
                     )
                     cancel_event.set()
                     break
+                if info in ("SERVICE", "MISSING"):
+                    # v150: service/deleted message fail nahi, skipped hai
+                    _skipped_n += 1
+                    _dedup_mark(_dedup_k, mid)
+                    async with stats.lock:
+                        stats.done += 1
+                    _batch_save_progress(owner_id, src_chat, start_id, end_id, mid, public_fast)
+                    await _update_batch_status(status_msg, stats)
+                    continue
                 if info == "OFFLINE" or info is None:
                     print(f"[BATCH FAIL] msg {mid}: fetch se info nahi mila (reason upar wali [BATCH FAIL] line me hai)", flush=True)
                     async with stats.lock:
@@ -4738,7 +4769,7 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
 #   chalta) -> files same (naam/caption/order same), par message ID/time naye.
 # - Naya group forum + private banega (CreateChannel megagroup=True, forum=True,
 #   koi username set nahi -> private). Topics userbot se banenge
-#   (channels.CreateForumTopic, user account ko ye allowed hai).
+#   (messages.CreateForumTopic, user account ko ye allowed hai).
 CLONE_STATES = {}  # uid -> {"step": "WAITING_LINK"}
 CLONE_ACTIVE = {}  # uid -> asyncio.Event (cancel flag, /cancel se set hota hai)
 CLONE_SKIP = {}  # v136: uid -> set(topic_key) — user ne jin folders ko skip kiya
@@ -4833,8 +4864,8 @@ async def _clone_create_topic(userbot, dest_chat_id, title):
     peer = await userbot.resolve_peer(dest_chat_id)
     title = (title or "Folder")[:100]
     try:
-        upd = await userbot.invoke(raw.functions.channels.CreateForumTopic(
-            channel=peer, title=title,
+        upd = await userbot.invoke(raw.functions.messages.CreateForumTopic(
+            peer=peer, title=title,
             random_id=_rand.randint(1, 2**63 - 1)))
         _candidates = []
         for _u in (getattr(upd, "updates", []) or []):
@@ -4866,7 +4897,7 @@ async def _clone_send_text(userbot, dest_peer, topic_id, text):
     try:
         _res = await userbot.invoke(raw.functions.messages.SendMessage(
             peer=dest_peer, message=text,
-            random_id=_rand.randint(1, 2**63 - 1), reply_to=raw.types.InputReplyToMessage(reply_to_msg_id=int(topic_id), top_msg_id=int(topic_id))))
+            random_id=_rand.randint(1, 2**63 - 1), reply_to=(raw.types.InputReplyToMessage(reply_to_msg_id=int(topic_id), top_msg_id=int(topic_id)) if topic_id else None)))
         # v95: id wapas do (pin copy ke liye); na mile to pehle jaisa True.
         _mid = _updates_msg_id(_res)
         return _mid if _mid else True
@@ -4881,7 +4912,7 @@ async def _clone_send_text(userbot, dest_peer, topic_id, text):
 # Design (v48 /clone ke hi verified tareeke par, naya code nahi):
 # - Group create BOT se nahi hota, sirf user account (userbot, /login session)
 #   se hota hai -> naye group ka owner wahi account hoga jisne /create chalaya.
-# - Topics userbot se banenge (channels.CreateForumTopic, _clone_create_topic
+# - Topics userbot se banenge (messages.CreateForumTopic, _clone_create_topic
 #   reuse) — bot se topic banane par BOT_METHOD_INVALID aata hai.
 # - Topics ek hi message me bhejne hain: har naam ek nayi line par, ya comma
 #   se alag karke. Jaise:
@@ -6459,7 +6490,7 @@ async def run_fbatch(client, uid, src_chat, dest_chat, status_msg):
         FBATCH_ACTIVE.pop(uid, None)
 
 
-async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_start=None, range_end=None, dest_override=None, dest_title=None, mode_label="Clone"):
+async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_start=None, range_end=None, dest_override=None, dest_title=None, mode_label="Clone", dest_channel=None):
     """Poora clone: topics nikalo -> naya private group -> same folders ->
     har folder ki saari messages (oldest-first) copy karo. Sequential, ek-ek karke.
     v72: only_topic diya ho to sirf wahi folder nikalega, range_start/end
@@ -6537,7 +6568,12 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                         await asyncio.sleep(3)
             _lost.append((_wids[0], _wids[-1]))
             return []
-        if dest_override:
+        if dest_channel:
+            # v149: dest CHANNEL hai — folder header + pin mode.
+            dest_id = dest_channel
+            await safe_edit(status_msg, f"📂 **Folders mile:** `{len(topic_titles) if topics else 1}`\n"
+                            f"Messages: `{_total_ids}` — channel me folder-wise bhej raha hun (har folder ka naam pehle pin hoga)...")
+        elif dest_override:
             # v103: apna group reuse karo — naya mat banao.
             dest_id = dest_override
             await safe_edit(status_msg, f"📂 **Folders mile:** `{len(topic_titles) if topics else 1}`\n"
@@ -6557,8 +6593,13 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
         dest_peer = await userbot.resolve_peer(dest_id)
         _dedup_k = _dedup_key(uid, src_chat, dest_id)  # v139
         # STEP 3: same folders naye group me (General = 1, pehle se hota hai)
-        dest_map = {1: 1}
-        if topics:
+        # v149: channel dest par topic nahi banta — dest_tid None matlab
+        # plain send (header + pin se folder alag dikhega).
+        dest_map = {1: None} if dest_channel else {1: 1}
+        if dest_channel and topics:
+            for _tid149, _ in topics:
+                dest_map[_tid149] = None
+        if topics and not dest_channel:
             # v103: reuse wale group me pehle se bane folders dobara mat banao.
             _existing = {}
             if dest_override:
@@ -6586,6 +6627,7 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
         # v95 PIN-COPY: source ke pinned IDs ek baar nikalo.
         _pinned_ids = await _get_pinned_ids(userbot, src_chat)
         _pinned_n = 0
+        _hdr_state = {"n": 0}  # v149: channel me pin hue folder headers
         copied = failed = skipped = 0
         _failed_ids = []  # v143
         # v109: dest topic card ke counts ke liye BatchStats.
@@ -6708,7 +6750,9 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                     # ke saath pakke se banao (pehle sirf reply-wala try
                     # tha; wo fail ho to card banta hi nahi tha, isiliye
                     # folder me status bar dikhta hi nahi tha).
-                    _dprog = await _make_dest_card(
+                    # v149: channel dest par progress card nahi — channel
+                    # saaf rahega, sirf header (pinned) + files dikhengi.
+                    _dprog = None if dest_channel else await _make_dest_card(
                         dest_tid, f"⏳ File: {info.get('file_name') or m.id}")
                     # v138 DIRECT PEHLE: file_id se server-side send —
                     # na download, na upload, turant copy. Fail ho
@@ -6795,6 +6839,117 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
         # v136: SKIP-FOLDER control — alag message par button, taaki
         # status edits se takraye nahi. Jo folder chal raha hoga use
         # skip karke agla folder shuru ho jayega.
+        async def _channel_folder_flow():
+            """v149: group -> channel systematic folder mode.
+            Pehle poori range scan karke har folder ke message IDs
+            alag karo, phir ek-ek folder: pehle folder ka naam
+            channel me likho + pin karo, phir us folder ki saari
+            files oldest-first bhejo. Channel me har folder apne
+            pinned naam ke neeche saaf alag dikhega, mix nahi hoga."""
+            nonlocal skipped
+            # Pehle se pinned headers — resume/rerun par dobara na bane
+            _existing_headers = set()
+            try:
+                async for _pm in userbot.search_messages(
+                        dest_id, filter=enums.MessagesFilter.PINNED, limit=200):
+                    _pt = (getattr(_pm, "text", None) or "").strip()
+                    if _pt.startswith("📂 "):
+                        _existing_headers.add(
+                            _pt.split("\n")[0][2:].strip().lower())
+            except Exception as e:
+                print(f"[HEADER] pinned list fail: {e}", flush=True)
+            # STEP 1: scan — folder-wise ID buckets (sirf IDs, halka)
+            _buckets_ids = {}
+            _scan_seen = 0
+            _ws = _lo
+            while _ws <= _hi and not cancel_event.is_set():
+                _wmsgs = await _fetch_window(_ws)
+                for _m in _wmsgs:
+                    if not _m or getattr(_m, "empty", False):
+                        continue
+                    _tid = _clone_topic_key(_m)
+                    if only_topic:
+                        _tname = topic_titles.get(
+                            _tid, "General" if _tid == 1 else "")
+                        if _tname.lower() != only_topic.lower():
+                            continue
+                    if not _m.media and not _m.text:
+                        continue
+                    _buckets_ids.setdefault(_tid, []).append(_m.id)
+                    _scan_seen += 1
+                await safe_edit(status_msg,
+                    f"🔍 **Folders scan ho rahe hain...**\n"
+                    f"Read: `{min(_ws + 99, _hi)}` / `{_hi}` IDs | "
+                    f"Files mile: `{_scan_seen}`")
+                _ws += 100
+            _order = [1] + [tid for tid, _ in (topics or []) if tid != 1]
+            for _k in _buckets_ids:
+                if _k not in _order:
+                    _order.append(_k)
+            # STEP 2: folder-by-folder — header + pin, phir files
+            for _key in _order:
+                if cancel_event.is_set():
+                    break
+                _fids = sorted(_buckets_ids.get(_key, []))
+                if not _fids:
+                    continue
+                if _key in _skipset:
+                    skipped += len(_fids)
+                    continue
+                _fname = (topic_titles.get(_key, "General")
+                          if _key != 1 else "General")
+                _pending = [i for i in _fids
+                            if not _dedup_seen(_dedup_k, i)]
+                if not _pending:
+                    continue  # ye folder pehle hi ja chuka hai
+                if _fname.lower() not in _existing_headers:
+                    _hdr_text = (f"📂 {_fname}\n"
+                                 f"━━━━━━━━━━━━━━\n{len(_fids)} files")
+                    _hdr_id = None
+                    for _sender in (client, userbot):
+                        try:
+                            _hm = await _sender.send_message(
+                                dest_id, _hdr_text,
+                                parse_mode=enums.ParseMode.DISABLED)
+                            _hdr_id = getattr(_hm, "id", None)
+                            break
+                        except Exception as e:
+                            print(f"[HEADER] send fail ({_fname}): {e}",
+                                  flush=True)
+                    if _hdr_id:
+                        if await _pin_delivered(userbot, client,
+                                                dest_id, _hdr_id):
+                            _hdr_state["n"] += 1
+                        _existing_headers.add(_fname.lower())
+                        print(f"[HEADER] folder header pin: {_fname} "
+                              f"({len(_fids)} files)", flush=True)
+                for _cs in range(0, len(_fids), 100):
+                    if cancel_event.is_set():
+                        break
+                    if _key in _skipset:
+                        skipped += max(0, len(_fids) - _cs - 100)
+                        break
+                    _chunk_ids = _fids[_cs:_cs + 100]
+                    try:
+                        _cmsgs = await userbot.get_messages(
+                            src_chat, _chunk_ids)
+                    except Exception as e:
+                        print(f"[HEADER] folder chunk fetch fail: {e}",
+                              flush=True)
+                        continue
+                    if _cmsgs is None:
+                        continue
+                    if not isinstance(_cmsgs, list):
+                        _cmsgs = [_cmsgs]
+                    _cmsgs = [m for m in _cmsgs
+                              if m and not getattr(m, "empty", False)]
+                    _cmsgs.sort(key=lambda mm: mm.id)
+                    if _cmsgs:
+                        await _copy_buckets({_key: _cmsgs}, [_key])
+                    await safe_edit(status_msg,
+                        f"📂 **Folder:** `{_fname}`\n"
+                        f"✅ Copied: `{copied}` | ❌ Failed: `{failed}` | "
+                        f"⏭️ Skipped: `{skipped}`")
         _ctrl_state = {"key": None}
         try:
             _ctrl_msg = await client.send_message(
@@ -6809,8 +6964,14 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
             )
         except Exception:
             _ctrl_msg = None
-        _wstart = _lo
-        _fetch_task = asyncio.create_task(_fetch_window(_wstart))
+        if dest_channel and topics:
+            # v149: folder-header mode — pipeline ki jagah folder flow
+            await _channel_folder_flow()
+            _wstart = _hi + 1
+            _fetch_task = None
+        else:
+            _wstart = _lo
+            _fetch_task = asyncio.create_task(_fetch_window(_wstart))
         _seen = 0
         while _wstart <= _hi:
             if cancel_event.is_set():
@@ -6872,14 +7033,16 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
             _filt += f"\n📂 Sirf folder: `{only_topic}`"
         if range_start is not None or range_end is not None:
             _filt += f"\n🔢 Range: `{range_start or 'shuru'}` - `{range_end or 'aakhri'}`"
-        _dest_label = dest_title if dest_override else f"{src_title} Clone"
-        _dest_word = "Dest group" if dest_override else "Naya group"
+        _dest_label = dest_title if (dest_override or dest_channel) else f"{src_title} Clone"
+        _dest_word = "Dest channel" if dest_channel else ("Dest group" if dest_override else "Naya group")
         done_text = (f"✅ {_fancy(mode_label + ' complete!')}\n"
                      f"📦 {_dest_word}: `{_dest_label}`{_filt}\n"
                      f"📂 Folders: `{len(topic_titles) if topics else 1}`\n"
                      f"✅ Copied: `{copied}` | ❌ Failed: `{failed}` | ⏭️ Skipped: `{skipped}`")
         if _pinned_n:
             done_text += f"\n📌 Pinned copy hue: `{_pinned_n}`"
+        if dest_channel and _hdr_state["n"]:
+            done_text += f"\n📂 Folder headers pin hue: `{_hdr_state['n']}`"
         if invite:
             done_text += f"\n🔗 Invite: {invite}"
         if cancel_event.is_set():
@@ -10209,6 +10372,21 @@ async def message_dispatcher(client, message):
                         if not _bre:
                             await message.reply_text("❌ History nahi mili — source check karo, phir dobara Start Forwarding se karo.")
                             return
+                    if _st.get("is_group"):
+                        # v149: group -> channel folder-header mode
+                        _fold149 = _st.get("folder_name")
+                        if (_fold149 or "").lower() in ("all", "sab", "all folders"):
+                            _fold149 = None
+                        status_msg = await message.reply_text(
+                            "🔥 𝐏𝐑𝐎 𝐓𝐔𝐑𝐁𝐎 𝐓𝐑𝐀𝐍𝐒𝐅𝐄𝐑 𝐏𝐈𝐏𝐄𝐋𝐈𝐍𝐄 🔥\n"
+                            f"📂 {_fancy('Dest Channel')}: `{_set_dest}` (settings chat ID — folder header + pin)"
+                        )
+                        await run_clone(client, user_id, _src, status_msg,
+                                        only_topic=_fold149, range_start=_brs,
+                                        range_end=_bre, dest_channel=_set_dest,
+                                        dest_title=str(_set_dest),
+                                        mode_label="Extract")
+                        return
                     status_msg = await message.reply_text(
                         "🔥 𝐏𝐑𝐎 𝐓𝐔𝐑𝐁𝐎 𝐓𝐑𝐀𝐍𝐒𝐅𝐄𝐑 𝐏𝐈𝐏𝐄𝐋𝐈𝐍𝐄 🔥\n"
                         f"📂 {_fancy('Dest')}: `{_set_dest}` (settings chat ID — flat)"
@@ -10324,6 +10502,8 @@ async def message_dispatcher(client, message):
                             "start": _start, "end": _end,
                             "total": total_files,
                             "only_topic": _st.get("only_topic"),
+                            "is_group": _st.get("is_group"),
+                            "folder_name": _st.get("folder_name"),
                             "name": _st.get("name"),
                         }
                         await message.reply_text(
@@ -10353,6 +10533,18 @@ async def message_dispatcher(client, message):
         status_msg = await message.reply_text(
             f"🔥 𝐏𝐑𝐎 𝐓𝐔𝐑𝐁𝐎 𝐓𝐑𝐀𝐍𝐒𝐅𝐄𝐑 𝐏𝐈𝐏𝐄𝐋𝐈𝐍𝐄 🔥\nBatch started — `{total_files}` items.{_auto_line}"
         )
+        if _st.get("is_group") and _dest_override:
+            # v149: group -> channel folder-header mode
+            _fold149 = _st.get("folder_name")
+            if (_fold149 or "").lower() in ("all", "sab", "all folders"):
+                _fold149 = None
+            await run_clone(client, user_id, _src, status_msg,
+                            only_topic=_fold149, range_start=_start,
+                            range_end=_end, dest_channel=_dest_override,
+                            dest_title=(locals().get("_auto_title")
+                                        or str(_dest_override)),
+                            mode_label="Extract")
+            return
         await run_batch(client, user_id, _src, _start, _end, status_msg,
                         public_fast=_is_pub, only_topic=_st.get("only_topic"),
                         dest_override=_dest_override)
@@ -10643,6 +10835,9 @@ async def main():
     print("👉 V145: GetForumTopics bug fix (messages.GetForumTopics, peer param) — folder list ab chalegi", flush=True)
     print("👉 V146: /cancel turant rokega (badi file ke beech me bhi), resume purana ruka batch saaf karke chalega", flush=True)
     print(f"👉 V147: SPEED WAPAS — MULTI_PARTS={MULTI_PARTS}, UPLOAD_WORKERS={UPLOAD_WORKERS} (v140 jaisi setting)", flush=True)
+    print("👉 V148: FOLDER FIX — CreateForumTopic ab messages namespace se (Kurigram me channels me hai hi nahi, isliye har folder fail hokar General me ja raha tha)", flush=True)
+    print("👉 V149: FOLDER HEADER — group se channel me pehle folder ka naam likhkar pin, phir us folder ki files (folder-by-folder systematic)", flush=True)
+    print("👉 V150: SERVICE SKIP — group/folder bane wale service message aur deleted ID ab Failed nahi, Skipped gine jayenge", flush=True)
     if not OWNER_ID and SESSION_STRING:
         print("⚠️ OWNER_ID set nahi hai — owner userbot fallback BAND hai "
               "(strangers owner account par download na chala payen). Apni "
