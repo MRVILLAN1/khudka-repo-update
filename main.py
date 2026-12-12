@@ -58,6 +58,10 @@ logger = logging.getLogger("VILLAN_BOT")
 # bhar deta hai, asli [BATCH]/[DOWNLOAD] lines dab jati hain. Transport
 # ka shor band karo — session reconnect ki INFO lines abhi bhi dikhengi.
 logging.getLogger("pyrogram.connection.transport.tcp.tcp").setLevel(logging.WARNING)
+# v141: connection connect/disconnect ki INFO lines bhi band — live
+# log me 49s me 7163 lines inhi ki thi, asli [BATCH] lines dab gayi
+# thi aur log likhne ka bojh bhi pad raha tha. ERROR abhi bhi dikhega.
+logging.getLogger("pyrogram.connection.connection").setLevel(logging.WARNING)
 logging.getLogger("asyncio").setLevel(logging.ERROR)
 # FIX 2026-12-02: FloodWait par session logger har request par
 # "Waiting for X seconds" (WARNING) chhapta hai — bade batch ke log
@@ -516,7 +520,21 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # (3) Public direct copy ke baad 2s FAST_GAP lagta tha — ab
 #     PUBLIC_GAP default 0.5s hai (env se badal sakte ho; FloodWait
 #     aaye to PUBLIC_GAP=1 kar dena).
-VERSION = "v140"
+# v141 (2026-12-12): BATCH Atakne ka FIX — live log me 49 second me
+# 2382 baar media connection connect/disconnect ho raha tha (DC5),
+# batch wahi atak gaya aur ek message fetch bhi fail hua. Wajah:
+# ek saath kai media session/part chal rahe the, connection reset
+# par har part alag session evict/bana raha tha, aur Kurigram har
+# invoke ko andar 10 baar retry karke connection restart karta tha
+# — reset ka toofaan ban gaya. Fix: (1) connection log ka shor band,
+# (2) MULTI_PARTS default 3->2 aur env se 1 bhi chalega (pehle floor
+# 3 tha, kam kar hi nahi sakte the), UPLOAD_WORKERS default 3->2,
+# (3) media session banana lock se — ek saath kai session nahi
+# banenge, (4) ek time par sirf EK multi-download (prefetch aur
+# fallback ek saath GetFile nahi marenge), (5) GetFile/SaveBigFilePart
+# invoke retries 10->2, hamara apna retry upar hai hi, (6) reset
+# aate hi us file ke bache parts ek-ek karke (wave=1) aayenge.
+VERSION = "v141"
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
 # nahi aana chahiye, jaise v51 se pehle tha. v90 ne pehli file ka prefetch
 # download silent kiya tha, par prefetch fail hone par upload_one ka
@@ -1923,7 +1941,9 @@ async def download_file_classic(user_client, info, prog_msg, stats=None, uid=Non
 # v93: floor 3 — Koyeb env MULTI_PARTS=1 live tha, isliye multi band tha aur
 # har file classic download par naya ExportAuthorization mangti thi (FloodWait).
 # 3 parts = v47 wala safe level (6 se flood badhta hai), delivery order sequential hi rahega.
-MULTI_PARTS = max(3, min(8, int(os.environ.get("MULTI_PARTS", "3"))))
+# v141: floor hata diya, default 2. Reset/Flood zyada aaye to Koyeb
+# env MULTI_PARTS=1 karke sabse safe mode chal sakta hai.
+MULTI_PARTS = max(1, min(8, int(os.environ.get("MULTI_PARTS", "2"))))
 # v52: 10MB -> 1MB. 2026-10-28 logs me 5-9MB ke BIJZLI PDF (DC4) classic
 # path par ja rahe the, aur classic download_media HAR file par DC4 ko
 # naya auth-export karta hai -> ExportAuthorization FloodWait (121s...).
@@ -1939,6 +1959,8 @@ MULTI_CHUNK = 1024 * 1024  # 1MB parts (Pyrogram ke get_file jaisa)
 # hain sirf setup me. Session kharab ho jaye to evict karke agli file me
 # naya ban jata hai (fallback classic waise hi hai).
 _MEDIA_SESSION_CACHE = {}  # (id(client), dc_id) -> Session
+_MEDIA_SESSION_LOCK = asyncio.Lock()  # v141: ek saath kai session na banein
+_MULTI_DL_LOCK = asyncio.Lock()  # v141: ek time par ek hi multi-download
 
 # v94: network-reset pehchano — ye transient hai (FloodWait/406 jaisa
 # permanent nahi), isliye is par retry + backoff banta hai.
@@ -1994,7 +2016,9 @@ def _evict_media_sessions(user_client, dc_id=None):
 # UPLOAD_WORKERS env se 1..4 badla ja sakta hai (default 3); kabhi
 # FloodWait zyada aaye to Koyeb env me UPLOAD_WORKERS=2 kar dena,
 # code badalne ki zaroorat nahi. 1 = stock save_file (koi badlav nahi).
-UPLOAD_WORKERS = max(1, min(4, int(os.environ.get("UPLOAD_WORKERS", "3"))))
+# v141: default 3->2, connection par bojh kam. Zyada rukawat aaye to
+# env UPLOAD_WORKERS=1 (stock upload) kar dena.
+UPLOAD_WORKERS = max(1, min(4, int(os.environ.get("UPLOAD_WORKERS", "2"))))
 _UPLOAD_PART_SIZE = 512 * 1024  # SaveBigFilePart ki part size (Kurigram jaisi)
 
 
@@ -2071,7 +2095,8 @@ async def _parallel_save_file(client, orig_save_file, path, file_id=None,
                                 _raw.functions.upload.SaveBigFilePart(
                                     file_id=big_file_id, file_part=part,
                                     file_total_parts=total_parts,
-                                    bytes=data))
+                                    bytes=data),
+                                retries=2)  # v141
                             break
                         except FloodWait as e:
                             tries += 1
@@ -2147,9 +2172,15 @@ async def _get_media_session(user_client, dc_id):
     cached = _MEDIA_SESSION_CACHE.get(key)
     if cached is not None:
         return cached
-    session = await user_client.get_session(dc_id, is_media=True, temporary=True)
-    _MEDIA_SESSION_CACHE[key] = session
-    return session
+    # v141: lock ke bina reset ke time kai part ek saath naya session
+    # bana lete the — wahi connection toofaan ki ek wajah thi.
+    async with _MEDIA_SESSION_LOCK:
+        cached = _MEDIA_SESSION_CACHE.get(key)
+        if cached is not None:
+            return cached
+        session = await user_client.get_session(dc_id, is_media=True, temporary=True)
+        _MEDIA_SESSION_CACHE[key] = session
+        return session
 
 
 async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, dm_prog=None):
@@ -2184,15 +2215,17 @@ async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, d
     dl_path = os.path.join(tmpdir, info["file_name"])
     try:
         n_parts = (file_size + MULTI_CHUNK - 1) // MULTI_CHUNK
+        _wave_parts = [MULTI_PARTS]  # v141: reset aaya to 1 ho jayega
         downloaded = [0]
         start_time = time.time()
         last_update = [time.time()]
         label = f"📥 Downloading • ID `{msg_id}`"
         f = open(dl_path, "wb")
         try:
-            for wave_start in range(0, n_parts, MULTI_PARTS):
+            wave_start = 0
+            while wave_start < n_parts:
                 wave = list(range(
-                    wave_start, min(wave_start + MULTI_PARTS, n_parts)))
+                    wave_start, min(wave_start + _wave_parts[0], n_parts)))
 
                 async def _fetch_part(p):
                     nonlocal session
@@ -2203,6 +2236,7 @@ async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, d
                                 _raw.functions.upload.GetFile(
                                     location=location, offset=offset,
                                     limit=MULTI_CHUNK),
+                                retries=2,  # v141: andar ke 10 retry hi restart-toofaan the
                                 sleep_threshold=60)
                             break
                         except FloodWait as e:
@@ -2215,6 +2249,7 @@ async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, d
                             # 2s phir 5s ruk kar fresh session se retry.
                             if not _is_net_reset_error(e) or attempt == 2:
                                 raise
+                            _wave_parts[0] = 1  # v141: bache parts ek-ek karke
                             _wait = 2 if attempt == 0 else 5
                             print(f"[NET] part {p} msg {msg_id}: reset "
                                   f"({e}), {_wait}s ruk kar fresh session "
@@ -2231,6 +2266,7 @@ async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, d
 
                 results = await asyncio.gather(
                     *[_fetch_part(p) for p in wave])
+                wave_start += len(wave)
                 for p, data in sorted(results):
                     f.seek(p * MULTI_CHUNK)
                     f.write(data)
@@ -2341,8 +2377,11 @@ async def download_file(user_client, info, prog_msg, stats=None, uid=None, bot_c
                 and info.get("file_id")
                 and (info.get("file_size", 0) or 0) >= MULTI_MIN_SIZE):
             try:
-                dl_path = await _download_multi(
-                    user_client, info, prog_msg, stats, uid, bot_client, dm_prog)
+                # v141: prefetch (agli file) aur current file ka
+                # download ek saath GetFile na marein — ek time par ek.
+                async with _MULTI_DL_LOCK:
+                    dl_path = await _download_multi(
+                        user_client, info, prog_msg, stats, uid, bot_client, dm_prog)
                 # classic jaisa tail: photo extension fix + video thumb
                 if info.get("kind") == "photo" and not dl_path.lower().endswith(
                         (".jpg", ".jpeg", ".png", ".webp")):
@@ -10294,6 +10333,7 @@ async def main():
     print("👉 V138: DIRECT PEHLE (file_id server-side, fail par download+upload) + dest folder card pakka chalega + DM per-file status band", flush=True)
     print("👉 V139: AUDIT FIX — version-pin, log-group default band, atomic+encrypted data, env check, 2GB+ direct, duplicate-copy record, card 3s", flush=True)
     print(f"👉 V140: PUBLIC FAST WAPAS — public channel ID se bhi auto-detect, per-file card band, gap {PUBLIC_GAP}s", flush=True)
+    print(f"👉 V141: BATCH Atakna FIX — connection toofaan band, MULTI_PARTS={MULTI_PARTS}, UPLOAD_WORKERS={UPLOAD_WORKERS}, ek time par ek download", flush=True)
     if not OWNER_ID and SESSION_STRING:
         print("⚠️ OWNER_ID set nahi hai — owner userbot fallback BAND hai "
               "(strangers owner account par download na chala payen). Apni "
