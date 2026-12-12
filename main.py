@@ -572,7 +572,13 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # GetForumTopics channels me nahi, messages me hai, aur param ka
 # naam channel nahi peer hai. Isi liye folder/topic list fail ho
 # rahi thi ("topics list fail"). Dono jagah theek kiya.
-VERSION = "v145"
+# v146 (2026-12-12): /cancel turant kaam karega. Pehle cancel sirf
+# flag set karta tha aur batch badi file ke download/upload ke
+# khatam hone tak atka rehta tha; resume bhi "batch chal raha hai"
+# bolkar ruk jata tha. Ab batch ka task yaad rakha jata hai,
+# /cancel use turant rokta hai, aur resume purane ruke hue batch
+# ka intezaar karke khud saaf kar deta hai.
+VERSION = "v146"
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
 # nahi aana chahiye, jaise v51 se pehle tha. v90 ne pehli file ka prefetch
 # download silent kiya tha, par prefetch fail hone par upload_one ka
@@ -830,6 +836,7 @@ SETCHANNEL_STATES = {}  # v102: uid -> {"step": "WAITING_ID"}
 PUBLIC_STATES = {}  # v104: /public hata diya gaya (v101) — sirf state cleanup ke liye bacha hai
 _RC_PENDING = {}  # v129: uid -> [chat_id, ...] (/removecopyright copyright list, 1-click leave ke liye)
 ACTIVE_BATCHES = {}  # user_id -> asyncio.Event (cancel flag)
+BATCH_TASKS = {}  # v146: user_id -> chal raha batch task (/cancel turant rokne ke liye)
 PAUSED_USERS = set()  # v142: /pause wale users (batch/clone rukega)
 _PAUSED_LOADED = [False]
 _ADAPTIVE_GAPS = {}  # v143: uid -> extra gap (per-user, sabka alag)
@@ -3773,8 +3780,22 @@ async def _handle_resume(client, uid, trigger_msg):
         except Exception:
             pass
     if uid in ACTIVE_BATCHES or uid in _RESUME_LOCK:
-        await client.send_message(uid, "⚠️ Batch pehle se chal raha hai, resume nahi kar sakte.")
-        return
+        _ev146 = ACTIVE_BATCHES.get(uid)
+        if _ev146 is not None and _ev146.is_set():
+            # v146: purana batch cancel ho chuka hai, bas band hone
+            # me time le raha hai — thoda ruko, phir saaf karke aage.
+            for _ in range(20):
+                if uid not in ACTIVE_BATCHES:
+                    break
+                await asyncio.sleep(0.5)
+            ACTIVE_BATCHES.pop(uid, None)
+            _t146 = BATCH_TASKS.pop(uid, None)
+            if _t146 is not None and not _t146.done():
+                _t146.cancel()
+            _RESUME_LOCK.discard(uid)
+        else:
+            await client.send_message(uid, "⚠️ Batch pehle se chal raha hai, resume nahi kar sakte.")
+            return
     entry = _batch_get_progress(uid)
     if not entry:
         await client.send_message(uid, "❌ Koi ruka hua batch nahi mila. Naya batch chalane ke liye /start karo aur 'Start Forwarding Now' dabao.")
@@ -4210,6 +4231,10 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
         print(f"[BATCH] Previous batch for {owner_id} stopped (new batch started)", flush=True)
     cancel_event = asyncio.Event()
     ACTIVE_BATCHES[owner_id] = cancel_event
+    try:
+        BATCH_TASKS[owner_id] = asyncio.current_task()  # v146
+    except Exception:
+        pass
     stats = BatchStats(total)
     # Settings: agar user ne chat ID set kiya hai to files wahi jayengi.
     # v101: dest_override (auto-dest channel) ho to wahi pehle chalega.
@@ -4619,7 +4644,14 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
                             gap = SLOW_GAP
                         await asyncio.sleep(gap)
             i += len(chunk)
+    except asyncio.CancelledError:
+        # v146: /cancel ne task turant roka (badi file ke beech me bhi).
+        # Progress pehle se save hai, resume wahi se hoga.
+        cancel_event.set()
+        print(f"[BATCH] cancel se turant ruka (owner {owner_id})", flush=True)
     finally:
+        if BATCH_TASKS.get(owner_id) is asyncio.current_task():
+            BATCH_TASKS.pop(owner_id, None)  # v146
         # v51: sirf apna hi cancel handle hatayo — purane batch ka finally
         # naye batch ka handle na uda de (warna naye batch ka /cancel kaam
         # nahi karega).
@@ -7436,6 +7468,9 @@ async def cancel_handler(client, message):
     if ev is not None:
         ev.set()
         hit = True
+        _bt = BATCH_TASKS.get(uid)  # v146: badi file ke beech me bhi turant roko
+        if _bt is not None and not _bt.done():
+            _bt.cancel()
     ev = CLONE_ACTIVE.get(uid)
     if ev is not None:
         ev.set()
@@ -10602,6 +10637,7 @@ async def main():
     print("👉 V143: chunk duplicate fix + per-user smart gap + pause har jagah/yaad rahe + clone failed list + broadcast default OFF", flush=True)
     print("👉 V144: smart gap har raste par + pause sendall/mkchannels + failed list sab jagah + chunk 25-25 me, service skip", flush=True)
     print("👉 V145: GetForumTopics bug fix (messages.GetForumTopics, peer param) — folder list ab chalegi", flush=True)
+    print("👉 V146: /cancel turant rokega (badi file ke beech me bhi), resume purana ruka batch saaf karke chalega", flush=True)
     if not OWNER_ID and SESSION_STRING:
         print("⚠️ OWNER_ID set nahi hai — owner userbot fallback BAND hai "
               "(strangers owner account par download na chala payen). Apni "
