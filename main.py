@@ -1,4 +1,5 @@
 import os
+import sys
 import re
 import time
 import json
@@ -11,7 +12,7 @@ import hashlib
 import threading
 from aiohttp import web
 from pyrogram import Client, filters, idle, enums
-from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, BotCommand
+from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, BotCommand, MessageEntity
 from pyrogram.errors import (
     FloodWait,
     ChannelPrivate,
@@ -582,7 +583,14 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # UPLOAD_WORKERS default 2 se 3. MULTI_PARTS ka floor 2 hai, taaki
 # purana env MULTI_PARTS=1 speed ko 2.5 MB/s par na rok de; poori
 # speed ke liye env me MULTI_PARTS=3 set karo ya env hata do.
-VERSION = "v152"
+# v167 (2026-12-18): user — "SAB KRKE FRESH VIRSON DO / AV JO JO
+# BATAYA WO CHAIYE": (1) SARA TEXT BOLD premium look — bot ka har
+# message (menu/welcome/help/error/progress card/caption) bold;
+# (2) log-group copy purane jaisi pakki — har file user ke naam
+# wale folder me alag se bhi jayegi, clone/folder copy me bhi
+# (pehle clone me log copy thi hi nahi). Slim 14 commands waisa
+# hi, hataye hue commands wapas NAHI aaye.
+VERSION = "v167"
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
 # nahi aana chahiye, jaise v51 se pehle tha. v90 ne pehli file ka prefetch
 # download silent kiya tha, par prefetch fail hone par upload_one ka
@@ -618,7 +626,7 @@ PARALLEL_TASKS = max(1, int(os.environ.get("PARALLEL_TASKS", "3")))
 # edit se Telegram edit-FloodWait lagta tha aur card atak jata tha.
 # Animation thoda slow chalega, par card zinda rahega. Env se badal
 # sakte ho: PROGRESS_EVERY=1 purana behaviour dega.)
-PROGRESS_EVERY = float(os.environ.get("PROGRESS_EVERY", "3"))
+PROGRESS_EVERY = float(os.environ.get("PROGRESS_EVERY", "1"))  # v165: atak-atak band
 # v115: animation tick — har ASLI progress edit par +1. Frame isi se
 # chalta hai (time se nahi), isliye typewriter/blink hamesha aage badhta
 # hai, kabhi skip ya ulta nahi.
@@ -834,6 +842,161 @@ if SESSION_STRING and len(SESSION_STRING) > 30:
         workers=16,
         sleep_threshold=60,
     )
+
+# --- v167: SARA TEXT BOLD (premium look) ---
+# Bot ka har bheja hua text bold hoga — menu, welcome, help, error,
+# progress/status card, photo caption. Tareeka: client ke
+# send_message / edit_message_text / edit_message_caption /
+# send_photo ko wrap karo. Kurigram me Message.reply_text ->
+# client.send_message, edit_text -> client.edit_message_text,
+# edit_caption -> client.edit_message_caption, reply_photo ->
+# client.send_photo jata hai (2.2.28 source se verify), isliye ye
+# 4 wrap saare 200+ call sites cover kar dete hain.
+# Bold lagane ka safe tareeka: pehle Kurigram ke apne parser se
+# text ko plain + entities me todo (jo **bold**, `code`, [link],
+# <b>html</b> pehle se hai wo waisa hi rahega), phir poore text par
+# ek BOLD entity aur laga do. Text ka content bilkul nahi badalta.
+# NAHI chhedte: (a) entities= ke saath aaya text — copy hue source
+# message ki apni formatting/custom emoji waisi hi rahegi;
+# (b) parse_mode=DISABLED — jaan-bujh kar plain rakha gaya text.
+# Koi bhi gadbad ho to original text waisa hi bhej do — bold ke
+# chakkar me delivery kabhi nahi rukegi. Callback popup (.answer)
+# Telegram me plain hi hota hai, use chhua hi nahi.
+async def _boldify(client, text, parse_mode, entities):
+    """(text, parse_mode, entities) -> bold wala version.
+    Kuch bhi fail ho to exception — caller original bhej dega."""
+    if not text or not isinstance(text, str):
+        return text, parse_mode, entities
+    if entities:
+        return text, parse_mode, entities
+    if parse_mode == enums.ParseMode.DISABLED:
+        return text, parse_mode, entities
+    plain, raw_entities = (await client.parser.parse(text, parse_mode)).values()
+    if not plain:
+        return text, parse_mode, entities
+    ents = []
+    for _e in raw_entities or []:
+        ents.append(await MessageEntity._parse(client, _e, {}))
+    # Telegram entity length UTF-16 code units me ginta hai
+    _u16 = len(plain.encode("utf-16-le")) // 2
+    ents.append(MessageEntity(
+        type=enums.MessageEntityType.BOLD, offset=0, length=_u16,
+        client=client))
+    return plain, enums.ParseMode.DISABLED, ents
+
+
+def _install_bold(client):
+    """Client ke text bhejne/edit karne wale methods par bold wrap.
+    Ek client par ek hi baar lagega (guard)."""
+    if client is None or getattr(client, "_villan_bold", False):
+        return
+    client._villan_bold = True
+
+    _orig_send_message = client.send_message
+
+    async def send_message(chat_id, text, parse_mode=None, entities=None, **kw):
+        try:
+            _t, _pm, _ents = await _boldify(client, text, parse_mode, entities)
+        except Exception:
+            _t, _pm, _ents = text, parse_mode, entities
+        try:
+            return await _orig_send_message(
+                chat_id, _t, parse_mode=_pm, entities=_ents, **kw)
+        except FloodWait:
+            raise
+        except Exception:
+            if (_t, _pm, _ents) != (text, parse_mode, entities):
+                return await _orig_send_message(
+                    chat_id, text, parse_mode=parse_mode,
+                    entities=entities, **kw)
+            raise
+
+    client.send_message = send_message
+
+    _orig_edit_text = client.edit_message_text
+
+    async def edit_message_text(chat_id, message_id, text=None,
+                                parse_mode=None, entities=None, **kw):
+        try:
+            _t, _pm, _ents = await _boldify(client, text, parse_mode, entities)
+        except Exception:
+            _t, _pm, _ents = text, parse_mode, entities
+        try:
+            return await _orig_edit_text(
+                chat_id, message_id, _t, parse_mode=_pm,
+                entities=_ents, **kw)
+        except FloodWait:
+            raise
+        except Exception:
+            if (_t, _pm, _ents) != (text, parse_mode, entities):
+                return await _orig_edit_text(
+                    chat_id, message_id, text, parse_mode=parse_mode,
+                    entities=entities, **kw)
+            raise
+
+    client.edit_message_text = edit_message_text
+
+    _orig_edit_caption = client.edit_message_caption
+
+    async def edit_message_caption(chat_id, message_id, caption,
+                                   parse_mode=None, caption_entities=None,
+                                   **kw):
+        try:
+            _t, _pm, _ents = await _boldify(
+                client, caption, parse_mode, caption_entities)
+        except Exception:
+            _t, _pm, _ents = caption, parse_mode, caption_entities
+        try:
+            return await _orig_edit_caption(
+                chat_id, message_id, _t, parse_mode=_pm,
+                caption_entities=_ents, **kw)
+        except FloodWait:
+            raise
+        except Exception:
+            if (_t, _pm, _ents) != (caption, parse_mode, caption_entities):
+                return await _orig_edit_caption(
+                    chat_id, message_id, caption, parse_mode=parse_mode,
+                    caption_entities=caption_entities, **kw)
+            raise
+
+    client.edit_message_caption = edit_message_caption
+
+    _orig_send_photo = client.send_photo
+
+    async def send_photo(chat_id, photo, caption="", parse_mode=None,
+                         caption_entities=None, **kw):
+        # Sirf bot ke apne photo caption (welcome/join wall — MARKDOWN)
+        # bold karo. File delivery ke caption HTML mode me pehle se
+        # _bold_text se bold aate hain — delivery path ko mat chhedo.
+        if parse_mode not in (enums.ParseMode.MARKDOWN,
+                              enums.ParseMode.DEFAULT, None):
+            return await _orig_send_photo(
+                chat_id, photo, caption=caption, parse_mode=parse_mode,
+                caption_entities=caption_entities, **kw)
+        try:
+            _t, _pm, _ents = await _boldify(
+                client, caption, parse_mode, caption_entities)
+        except Exception:
+            _t, _pm, _ents = caption, parse_mode, caption_entities
+        try:
+            return await _orig_send_photo(
+                chat_id, photo, caption=_t, parse_mode=_pm,
+                caption_entities=_ents, **kw)
+        except FloodWait:
+            raise
+        except Exception:
+            if (_t, _pm, _ents) != (caption, parse_mode, caption_entities):
+                return await _orig_send_photo(
+                    chat_id, photo, caption=caption, parse_mode=parse_mode,
+                    caption_entities=caption_entities, **kw)
+            raise
+
+    client.send_photo = send_photo
+
+
+_install_bold(app)
+_install_bold(user)
+
 
 USER_STATES = {}
 SETCHANNEL_STATES = {}  # v102: uid -> {"step": "WAITING_ID"}
@@ -1287,6 +1450,7 @@ async def get_userbot(uid):
             print(f"userbot start failed for {uid}: {e}", flush=True)
             return None
         _install_fast_upload(c)
+        _install_bold(c)  # v167: dest card bhi bold
         USER_CLIENTS[uid] = c
         return c
     # Owner fallback: sirf ASLI owner ke liye. Pehle OWNER_ID set na hone
@@ -1404,6 +1568,27 @@ class BatchStats:
         self.start = time.time()
         self.lock = asyncio.Lock()
         self._last_status_update = 0
+        self.activity = "⏳ Shuru ho raha hai..."  # v153 live activity
+        self.activity_time = time.time()
+
+
+def _set_activity(stats, text):  # v160
+    if stats is None:
+        return
+    try:
+        stats.activity = text
+        stats.activity_time = time.time()
+    except Exception:
+        pass
+
+
+async def _wait_activity(stats, seconds, text):  # v160: wait bhi dikhe
+    left = float(seconds)
+    while left > 0:
+        _set_activity(stats, f"{text} ({int(left)}s)")
+        step = min(1.0, left)
+        await asyncio.sleep(step)
+        left -= step
 
 
 async def _update_batch_status(status_msg, stats, force=False):
@@ -1426,9 +1611,13 @@ async def _update_batch_status(status_msg, stats, force=False):
     # v97 SRC style: wahi numbers (progress/bar/ok/fail/ETA), naya format.
     # Speed isme nahi dikhate — stats me speed track nahi hoti, jhoothi
     # speed likhna galat hoga.
+    _spin = ["◐", "◑", "◒", "◓"][int(now) % 4]  # v153 ghumta spinner
+    _act = getattr(stats, "activity", "") or ""
+    _act_age = int(now - getattr(stats, "activity_time", now))
     text = (
-        "🔥 𝐏𝐑𝐎 𝐓𝐔𝐑𝐁𝐎 𝐓𝐑𝐀𝐍𝐒𝐅𝐄𝐑 𝐏𝐈𝐏𝐄𝐋𝐈𝐍𝐄 🔥\n"
+        f"🔥 𝐏𝐑𝐎 𝐓𝐔𝐑𝐁𝐎 𝐓𝐑𝐀𝐍𝐒𝐅𝐄𝐑 𝐏𝐈𝐏𝐄𝐋𝐈𝐍𝐄 🔥 {_spin}\n"
         "━━━━━━━━━━━━━━━━━━\n"
+        f"🔴 LIVE: {_act} ({_act_age}s pehle)\n"
         f"📊 Progress: `{done}/{total}`\n"
         f"{bar} `{pct:.0f}%`\n"
         f"✅ Transferred: `{ok}` | ❌ Failed: `{fail}`\n"
@@ -1497,8 +1686,8 @@ async def progress_bar(
     stats=None, uid=None, bot_client=None, dest_msg=None
 ):
     """Premium style progress bar (screenshot wala design)."""
-    if message is None and dest_msg is None:
-        return  # v140: card hi nahi hai to edit ka kaam bhi nahi
+    if message is None and dest_msg is None and stats is None:
+        return  # v164: card na ho tab bhi activity likhni hai
     now = time.time()
     if (now - last_update[0]) < PROGRESS_EVERY and current != total:
         return
@@ -1528,6 +1717,15 @@ async def progress_bar(
 
     # UPLOADING ya DOWNLOADING
     op = "UPLOADING" if "Upload" in (action_title or "") else "DOWNLOADING"
+    if stats is not None:  # v153: status card par live kaam dikhe
+        try:
+            stats.activity = (f"{'📤 Upload' if op == 'UPLOADING' else '📥 Download'} "
+                              f"{percentage:.0f}% ({humanbytes(current)}/{humanbytes(total)}) "
+                              f"• {humanbytes(speed)}/s "
+                              f"• bacha ~{time_formatter(time_left * 1000)}")
+            stats.activity_time = now
+        except Exception:
+            pass
 
     _body = [
         _fancy(f"➤ {op} ➤ {percentage:.0f}%"),
@@ -2086,7 +2284,7 @@ async def download_file_classic(user_client, info, prog_msg, stats=None, uid=Non
 # 3 parts = v47 wala safe level (6 se flood badhta hai), delivery order sequential hi rahega.
 # v141: floor hata diya, default 2. Reset/Flood zyada aaye to Koyeb
 # env MULTI_PARTS=1 karke sabse safe mode chal sakta hai.
-MULTI_PARTS = max(2, min(8, int(os.environ.get("MULTI_PARTS", "5"))))  # v152 VPS default 5  # v147: default 3, floor 2
+MULTI_PARTS = max(2, min(3, int(os.environ.get("MULTI_PARTS", "3"))))  # v166: cap 3, .env me 5 ho tab bhi 3
 # v52: 10MB -> 1MB. 2026-10-28 logs me 5-9MB ke BIJZLI PDF (DC4) classic
 # path par ja rahe the, aur classic download_media HAR file par DC4 ko
 # naya auth-export karta hai -> ExportAuthorization FloodWait (121s...).
@@ -2137,6 +2335,15 @@ async def _stop_session_quietly(sess):
 
 def _evict_media_sessions(user_client, dc_id=None):
     """Cache se session(s) hatao (stale/broken hone par)."""
+    for k in [k for k in list(_MEDIA_POOL_CACHE)
+              if k[0] == id(user_client) and (dc_id is None or k[1] == dc_id)]:
+        for sess in _MEDIA_POOL_CACHE.pop(k):
+            try:
+                loop = asyncio.get_event_loop()
+                if loop.is_running():
+                    loop.create_task(_stop_session_quietly(sess))
+            except Exception:
+                pass
     for k in [k for k in list(_MEDIA_SESSION_CACHE)
               if k[0] == id(user_client) and (dc_id is None or k[1] == dc_id)]:
         sess = _MEDIA_SESSION_CACHE.pop(k)
@@ -2326,6 +2533,38 @@ async def _get_media_session(user_client, dc_id):
         return session
 
 
+_MEDIA_POOL_CACHE = {}
+
+
+async def _get_media_pool(user_client, dc_id, n=4):
+    """v155: ek DC ke liye n alag media sessions (connections).
+    Ek connection par Telegram speed ~2 MB/s par ruk jati hai — saare
+    parts ek hi session par the, isliye 10 parts ke baad bhi speed
+    wahi thi. Ab parts 4 connections par bante hain."""
+    key = (id(user_client), dc_id)
+    pool = _MEDIA_POOL_CACHE.get(key)
+    if pool and len(pool) >= n:
+        return pool
+    async with _MEDIA_SESSION_LOCK:
+        pool = _MEDIA_POOL_CACHE.get(key) or []
+        while len(pool) < n:
+            try:
+                pool.append(await user_client.get_session(
+                    dc_id, is_media=True, temporary=True))
+            except FloodWait as e:
+                print(f"[POOL] session banane par FloodWait {e.value}s, "
+                      f"wait kar raha hun", flush=True)
+                await asyncio.sleep(e.value + 2)
+            except Exception as e:
+                print(f"[POOL] session fail: {e} — jitne bane utne chalenge",
+                      flush=True)
+                break
+        if not pool:  # ek bhi na bana to purana single session
+            pool = [await _get_media_session(user_client, dc_id)]
+        _MEDIA_POOL_CACHE[key] = pool
+        return pool
+
+
 async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, dm_prog=None):
     """Ek file ke parts concurrent fetch karo. Success par dl_path,
     kisi bhi failure par exception (caller classic fallback lega)."""
@@ -2350,11 +2589,15 @@ async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, d
             file_reference=fid.file_reference, thumb_size=fid.thumbnail_size)
 
     dc_id = fid.dc_id
-    # v44: cached session (per-file session start ka ~1-3s overhead gaya)
-    session = await _get_media_session(user_client, dc_id)
+    # v155: 4 connections ka pool — parts inpar bante hain
+    pool = await _get_media_pool(user_client, dc_id, n=3)  # v166
+    session = pool[0]
     tmpdir = tempfile.mkdtemp(prefix=f"vln_{msg_id}_")
     info["tmpdir"] = tmpdir
     print(f"[DOWNLOAD] Starting msg {msg_id} ({file_size} bytes, multi)", flush=True)
+    if stats is not None:  # v159
+        stats.activity = f"📥 Download shuru • {file_size / 1048576:.0f} MB"
+        stats.activity_time = time.time()
     dl_path = os.path.join(tmpdir, info["file_name"])
     try:
         n_parts = (file_size + MULTI_CHUNK - 1) // MULTI_CHUNK
@@ -2366,15 +2609,17 @@ async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, d
         label = f"📥 Downloading • ID `{msg_id}`"
         f = open(dl_path, "wb")
         try:
-            wave_start = 0
-            while wave_start < n_parts:
-                wave = list(range(
-                    wave_start, min(wave_start + _wave_parts[0], n_parts)))
+            # v154 SPEED PIPELINE: wave system me sabse dheema part poori
+            # wave ko rokta tha (5 parts, phir wait). Ab continuous hai —
+            # ek part khatam hote hi agla turant shuru, ek time par
+            # MULTI_PARTS*2 parts hawa me. Door ke server (Frankfurt)
+            # par latency chhup jati hai, speed badhti hai.
+            _sem = asyncio.Semaphore(MULTI_PARTS)  # v166: 12 parts hawa me the, wahi stall ki jad thi
 
-                async def _fetch_part(p):
-                    nonlocal session
+            async def _fetch_part(p):
+                    session = pool[p % len(pool)]  # v155 round-robin
                     offset = p * MULTI_CHUNK
-                    for attempt in range(4):
+                    for attempt in range(4):  # v166
                         try:
                             # v152: part par 60s timeout — hang hua part
                             # poori wave ko rok deta tha, download ruka
@@ -2385,23 +2630,29 @@ async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, d
                                         location=location, offset=offset,
                                         limit=MULTI_CHUNK),
                                     retries=2,
-                                    sleep_threshold=60),
-                                timeout=60)
+                                    sleep_threshold=25),  # v166
+                                timeout=30)  # v166
                             break
                         except FloodWait as e:
-                            if attempt == 3:
+                            if attempt == 3:  # v166
                                 raise
+                            if stats is not None:  # v158
+                                stats.activity = (f"⏸️ Telegram wait "
+                                                  f"{e.value}s, phir download "
+                                                  f"chalega")
+                                stats.activity_time = time.time()
                             await asyncio.sleep(e.value + 1)
                         except (asyncio.TimeoutError, TimeoutError):
-                            if attempt == 3:
+                            if attempt == 3:  # v166
                                 raise
-                            print(f"[STALL] part {p} msg {msg_id}: 60s "
-                                  f"timeout, fresh session se retry "
-                                  f"{attempt + 1}/3", flush=True)
-                            _evict_media_sessions(user_client, dc_id)
-                            await asyncio.sleep(2)
-                            session = await _get_media_session(
-                                user_client, dc_id)
+                            print(f"[STALL] part {p} msg {msg_id}: 30s "
+                                  f"timeout, usi session se retry "
+                                  f"{attempt + 1}/4", flush=True)
+                            if stats is not None:  # v158
+                                stats.activity = ("⚠️ Download ka ek hissa "
+                                                  "atka, retry chal raha hai")
+                                stats.activity_time = time.time()
+                            await asyncio.sleep(2)  # v166: naya session nahi
                         except Exception as e:
                             # v94: ConnectionReset / BrokenPipe par turant
                             # fail mat karo — purani dead session hatao,
@@ -2413,24 +2664,24 @@ async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, d
                             print(f"[NET] part {p} msg {msg_id}: reset "
                                   f"({e}), {_wait}s ruk kar fresh session "
                                   f"se retry {attempt + 1}/2", flush=True)
-                            _evict_media_sessions(user_client, dc_id)
-                            await asyncio.sleep(_wait)
-                            session = await _get_media_session(
-                                user_client, dc_id)
+                            if stats is not None:  # v158
+                                stats.activity = ("⚠️ Connection toota, "
+                                                  "dobara jod raha hai")
+                                stats.activity_time = time.time()
+                            await asyncio.sleep(_wait)  # v157
                     if isinstance(r, _raw.types.upload.File):
                         return p, r.bytes
                     raise RuntimeError(
                         "multi: unexpected response "
                         f"{type(r).__name__} (CDN redirect -> classic)")
 
-                results = await asyncio.gather(
-                    *[_fetch_part(p) for p in wave])
-                wave_start += len(wave)
-                for p, data in sorted(results):
-                    f.seek(p * MULTI_CHUNK)
-                    f.write(data)
-                    downloaded[0] += len(data)
-                if time.time() - _last_log[0] >= 20:
+            async def _run_part(p):
+                async with _sem:
+                    _p, _data = await _fetch_part(p)
+                f.seek(_p * MULTI_CHUNK)
+                f.write(_data)
+                downloaded[0] += len(_data)
+                if time.time() - _last_log[0] >= 10:  # v158
                     _last_log[0] = time.time()
                     _el = max(time.time() - start_time, 0.1)
                     print(f"[DOWNLOAD] msg {msg_id}: "
@@ -2439,6 +2690,21 @@ async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, d
                           f"{file_size / 1048576:.0f} MB, "
                           f"{downloaded[0] / _el / 1048576:.1f} MB/s)",
                           flush=True)
+                    if stats is not None:  # v156 background DL bot par dikhe
+                        try:
+                            _spd = downloaded[0] / _el
+                            _eta = int(max(file_size - downloaded[0], 0)
+                                       / max(_spd, 1))
+                            stats.activity = (
+                                f"📥 Background download "
+                                f"{downloaded[0] * 100 // max(file_size, 1)}% "
+                                f"({downloaded[0] / 1048576:.0f}/"
+                                f"{file_size / 1048576:.0f} MB) • "
+                                f"{_spd / 1048576:.1f} MB/s • "
+                                f"bacha ~{time_formatter(_eta * 1000)}")
+                            stats.activity_time = time.time()
+                        except Exception:
+                            pass
                 if prog_msg is not None:
                     try:
                         await progress_bar(
@@ -2447,6 +2713,9 @@ async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, d
                             stats, uid, bot_client, dm_prog)
                     except Exception:
                         pass
+
+            await asyncio.gather(
+                *[_run_part(p) for p in range(n_parts)])
         finally:
             f.close()
         if os.path.getsize(dl_path) != file_size:
@@ -2915,8 +3184,10 @@ async def _raw_send_to_topic(client, peer, topic_id, kind, file_id=None,
                 and len(cap_text) > 7):
             import html as _html
             cap_text = _html.unescape(cap_text[3:-4])
+        if cap_text:
             # v46 FIX: Telegram entity length UTF-16 code units me ginta hai,
             # Python len() emoji text me kam ginata tha -> ENTITY_BOUNDS_INVALID
+            # v167: caption plain aaya ho (clone) tab bhi sara bold jayega.
             _cu16 = len(cap_text.encode("utf-16-le")) // 2
             cap_entities = [raw.types.MessageEntityBold(
                 offset=0, length=_cu16)]
@@ -3005,14 +3276,14 @@ async def get_or_create_topic(userbot, uid):
     NOTE: userbot use hota hai kyunki BOTS channels.GetForumTopics/
     CreateForumTopic use NAHI kar sakte (BOT_METHOD_INVALID)!
     Returns: topic ID. Fail par None."""
-    print(f"[TOPIC] Called for uid={uid}, LOG_GROUP_ID={LOG_GROUP_ID}", flush=True)
+    print("[TOPIC] log-group folder check ho raha hai", flush=True)  # v167: ID log me nahi
     if not LOG_GROUP_ID:
         return None
     # STEP 1: Pehle stored topic ID check karo (fast path)
     topics = _load_json(TOPICS_FILE, {})
     stored = topics.get(str(uid))
     if stored:
-        print(f"[TOPIC] Stored topic_id mil gaya: {stored}", flush=True)
+        print("[TOPIC] Stored folder mil gaya", flush=True)
         return stored
     # STEP 2: Stored nahi hai (redeploy par wipe ho gaya?) —
     # to group me EXISTING topic search karo (uid se), naya mat banao!
@@ -3031,7 +3302,7 @@ async def get_or_create_topic(userbot, uid):
             peer = await sc.resolve_peer(LOG_GROUP_ID)
             found_id = await _find_topic_id(sc, peer, str(uid))
             if found_id:
-                print(f"[TOPIC] ✅ EXISTING topic mil gaya: {found_id} for uid={uid}", flush=True)
+                print("[TOPIC] ✅ EXISTING folder mil gaya", flush=True)
                 topics[str(uid)] = found_id
                 _save_json(TOPICS_FILE, topics)
                 return found_id
@@ -3048,12 +3319,12 @@ async def get_or_create_topic(userbot, uid):
         title = f"{(u.first_name or 'User')[:25]} • {uid}"
     except Exception:
         pass
-    print(f"[TOPIC] Naya topic bana raha hun: '{title}'", flush=True)
+    print("[TOPIC] Naya folder bana raha hun", flush=True)
     topic_id = await _botapi_create_topic(title)
     if topic_id:
         topics[str(uid)] = topic_id
         _save_json(TOPICS_FILE, topics)
-        print(f"[TOPIC] ✅ SUCCESS: topic={topic_id} for uid={uid}", flush=True)
+        print("[TOPIC] ✅ SUCCESS: folder ban gaya", flush=True)
         return topic_id
     print(f"[TOPIC] ❌ FAILED: topic nahi ban saka", flush=True)
     return None
@@ -4360,9 +4631,21 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
         pending_holder = None
         # v40 SPEED: metadata CHUNK me fetch hota hai — 1 call me FETCH_CHUNK
         # (default 100) messages, pehle har message par alag call thi.
+        async def _heartbeat():  # v160: card hamesha zinda, atka na lage
+            while not cancel_event.is_set():
+                await asyncio.sleep(10)
+                try:
+                    if time.time() - stats.activity_time > 20:
+                        _set_activity(stats, "⏳ Kaam chal raha hai...")
+                    await _update_batch_status(status_msg, stats, force=True)
+                except Exception:
+                    pass
+        _hb_task = asyncio.create_task(_heartbeat())
         i = 0
         while i < len(ids) and not cancel_event.is_set():
             chunk = ids[i:i + FETCH_CHUNK]
+            stats.activity = f"🔍 Scan ho raha hai... {i}/{len(ids)} IDs"
+            stats.activity_time = time.time()
             fetched = await _fetch_chunk(fetch_client, src_chat, chunk)
             if fetched == "BREAK":
                 await client.send_message(
@@ -4589,11 +4872,17 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
                             await prog_msg.delete()
                         except Exception:
                             pass
-                    try:
-                        prog_msg = await client.send_message(
-                            owner_id, "⏳ Preparing…",
-                            parse_mode=enums.ParseMode.MARKDOWN)
-                    except Exception:
+                    # v156: dest channel/group hai to progress card
+                    # SIRF dest me chalega; bot DM me sirf pinned
+                    # status card rahega (duplicate card band).
+                    if dest_chat == owner_id:
+                        try:
+                            prog_msg = await client.send_message(
+                                owner_id, "⏳ Preparing…",
+                                parse_mode=enums.ParseMode.MARKDOWN)
+                        except Exception:
+                            prog_msg = None
+                    else:
                         prog_msg = None
                     # v109: dest (auto channel/group) me bhi progress card.
                     if dest_prog_msg:
@@ -4680,13 +4969,16 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
                     if not is_public and not public_fast:
                         _kind = info.get("kind") if isinstance(info, dict) else None
                         if _kind == "text":
-                            await asyncio.sleep(FAST_GAP)
+                            await _wait_activity(stats, FAST_GAP,
+                                                 "⏳ Agli file")  # v160
                         elif dest_chat == owner_id:
                             print(f"[WAIT] Private gap {int(PRIVATE_GAP)}s before next file", flush=True)
                             _left = int(PRIVATE_GAP)
                             while _left > 0:
                                 if cancel_event.is_set():
                                     break
+                                _set_activity(stats,
+                                              f"⏳ Agli file {_left}s me")
                                 if prog_msg is not None:
                                     await safe_edit(prog_msg, f"⏳ Next file in {_left}s")
                                 await asyncio.sleep(1)
@@ -4695,7 +4987,8 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
                             gap = (FAST_GAP if (
                                 isinstance(info, dict) and info.get("delivered_fast")
                             ) else SLOW_GAP) + _gap_extra(owner_id)  # v143
-                            await asyncio.sleep(gap)
+                            await _wait_activity(stats, gap,
+                                                 "⏳ Agli file")  # v160
                     else:
                         # v140: public direct copy ke baad sirf
                         # PUBLIC_GAP (0.5s), pehle 2s lagta tha.
@@ -4704,7 +4997,8 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
                             _gap_ok(owner_id)  # v143
                         else:
                             gap = SLOW_GAP
-                        await asyncio.sleep(gap)
+                        await _wait_activity(stats, gap,
+                                             "⏳ Agli file")  # v160
             i += len(chunk)
     except asyncio.CancelledError:
         # v146: /cancel ne task turant roka (badi file ke beech me bhi).
@@ -4720,6 +5014,7 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
         if ACTIVE_BATCHES.get(owner_id) is cancel_event:
             ACTIVE_BATCHES.pop(owner_id, None)
         _dedup_flush()  # v139
+        _hb_task.cancel()  # v153 heartbeat band
         # Background prefetch task roko + uske temp files saaf karo
         if locals().get("pending_task") is not None:
             try:
@@ -4923,8 +5218,11 @@ async def _clone_send_text(userbot, dest_peer, topic_id, text):
     if not text:
         return False
     try:
+        # v167: clone ka text bhi sara bold (premium look)
+        _tu16 = len(text.encode("utf-16-le")) // 2
         _res = await userbot.invoke(raw.functions.messages.SendMessage(
             peer=dest_peer, message=text,
+            entities=[raw.types.MessageEntityBold(offset=0, length=_tu16)],
             random_id=_rand.randint(1, 2**63 - 1), reply_to=(raw.types.InputReplyToMessage(reply_to_msg_id=int(topic_id), top_msg_id=int(topic_id)) if topic_id else None)))
         # v95: id wapas do (pin copy ke liye); na mile to pehle jaisa True.
         _mid = _updates_msg_id(_res)
@@ -6729,6 +7027,28 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                 return
         dest_peer = await userbot.resolve_peer(dest_id)
         _dedup_k = _dedup_key(uid, src_chat, dest_id)  # v139
+        # v167: LOG-GROUP COPY clone me bhi — har cloned file user ke
+        # naam wale log folder me alag se bhi jayegi, purane bot jaisi.
+        # Best-effort hai: copy fail ho to sirf log aayega, clone
+        # kabhi nahi rukega. (v166 tak clone me ye copy thi hi nahi,
+        # sirf single-link/batch me thi.)
+        _log_topic = None
+        if LOG_GROUP_ID:
+            try:
+                _log_topic = await get_or_create_topic(userbot, uid)
+            except Exception as e:
+                print(f"[CLONE] log folder nahi mila: {e}", flush=True)
+
+        async def _clone_log_copy(sent_id):
+            if not (LOG_GROUP_ID and _log_topic
+                    and isinstance(sent_id, int) and sent_id > 0):
+                return
+            try:
+                await client.copy_message(
+                    LOG_GROUP_ID, dest_id, sent_id,
+                    message_thread_id=_log_topic)
+            except Exception as e:
+                print(f"[CLONE] log-group copy fail: {e}", flush=True)
         # STEP 3: same folders naye group me (General = 1, pehle se hota hai)
         # v149: channel dest par topic nahi banta — dest_tid None matlab
         # plain send (header + pin se folder alag dikhega).
@@ -6769,6 +7089,19 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
         _failed_ids = []  # v143
         # v109: dest topic card ke counts ke liye BatchStats.
         _cstats = BatchStats(_total_ids)
+        _clone_folder = {"name": ""}
+        async def _clone_heartbeat():  # v163: folder copy live dikhe
+            while not cancel_event.is_set():
+                await asyncio.sleep(10)
+                try:
+                    _act = getattr(_cstats, "activity", "") or "⏳ Kaam chal raha hai..."
+                    await safe_edit(status_msg,
+                        f"📂 **Folder:** `{_clone_folder['name']}`\n"
+                        f"🔴 LIVE: {_act}\n"
+                        f"Copy ho raha hai... (total ab tak: ✅ {copied} | ❌ {failed} | ⏭️ {skipped})")
+                except Exception:
+                    pass
+        _clone_hb = asyncio.create_task(_clone_heartbeat())
         _dprog = None  # v109: dest topic ka per-file progress card
         _dmprog = None  # v137: DM progress card band hai — hamesha None (sirf dest card chalega)
         # v135: folder-copy wala hissa ab ek function hai,
@@ -6787,6 +7120,9 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                 import random as _randc
                 _res = await userbot.invoke(_rawc.functions.messages.SendMessage(
                     peer=dest_peer, message=_label,
+                    entities=[_rawc.types.MessageEntityBold(
+                        offset=0,
+                        length=len(_label.encode("utf-16-le")) // 2)],
                     random_id=_randc.randint(1, 2**63 - 1),
                     reply_to=_rawc.types.InputReplyToMessage(
                         reply_to_msg_id=int(_tid), top_msg_id=int(_tid))))
@@ -6819,6 +7155,7 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                 dest_tid = dest_map.get(key, 1)
                 fname = topic_titles.get(key, "General") if key != 1 else "General"
                 CLONE_CUR_FOLDER[uid] = (key, fname)
+                _clone_folder["name"] = fname  # v163
                 if _ctrl_msg is not None and _ctrl_state.get("key") != key:
                     _ctrl_state["key"] = key
                     try:
@@ -6862,6 +7199,7 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                     if info.get("kind") == "text":
                         _sent_id = await _clone_send_text(userbot, dest_peer, dest_tid, info["text"])
                         if _sent_id:
+                            await _clone_log_copy(_sent_id)  # v167
                             copied += 1
                             _dedup_mark(_dedup_k, m.id)  # v139
                             if m.id in _pinned_ids and isinstance(_sent_id, int):
@@ -6905,6 +7243,10 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                             prog_msg=_dprog, stats=_cstats, dm_prog=None)
                         if ok:
                             print(f"[CLONE] direct (file_id) copy • ID {m.id}", flush=True)
+                            _set_activity(_cstats, "⚡ Direct copy ho gaya")
+                        else:
+                            print(f"[CLONE] direct fail ID {m.id}, download+upload chalega", flush=True)
+                            _set_activity(_cstats, "📥 Direct nahi hua, download chal raha hai...")
                     if not ok:
                         if info.get("kind") == "too_big":
                             failed += 1
@@ -6939,6 +7281,8 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                         if info.get("tmpdir"):
                             shutil.rmtree(info["tmpdir"], ignore_errors=True)
                     if ok:
+                        await _clone_log_copy(
+                            ok if isinstance(ok, int) else None)  # v167
                         copied += 1
                         _dedup_mark(_dedup_k, m.id)  # v139
                         if _dprog is not None:
@@ -7067,9 +7411,15 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                     _hdr_id = None
                     for _sender in (client, userbot):
                         try:
+                            # v167: folder header bhi bold (entity se,
+                            # taaki folder naam ke special char na tootein)
                             _hm = await _sender.send_message(
                                 dest_id, _hdr_text,
-                                parse_mode=enums.ParseMode.DISABLED)
+                                entities=[MessageEntity(
+                                    type=enums.MessageEntityType.BOLD,
+                                    offset=0,
+                                    length=len(_hdr_text.encode(
+                                        "utf-16-le")) // 2)])
                             _hdr_id = getattr(_hm, "id", None)
                             break
                         except Exception as e:
@@ -7217,6 +7567,7 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
         CLONE_ACTIVE.pop(uid, None)
         CLONE_SKIP.pop(uid, None)
         CLONE_CUR_FOLDER.pop(uid, None)
+        _clone_hb.cancel()  # v163
 
 
 async def message_reply(status_msg, text):
@@ -7322,13 +7673,8 @@ def _join_kb():
 
 
 JOIN_WALL_TEXT = (
-    "**⚠️ Attention ⚠️**\n\n"
-    "**📢 Is bot ko use karne ke liye pehle hamara**\n"
-    "**updates channel join karna hoga!**\n\n"
-    "**✅ Required Action:**\n"
-    "**1. Neeche wale button se channel JOIN karo**\n"
-    "**2. Wapas aakar `/start` dabao ya ✅ button dabao**\n\n"
-    "**🚫 Access restricted until you join!**"
+    "⚠️ **Access Denied! Pehle channel join karein.**\n\n"
+    "🆘 Any Help"
 )
 
 
@@ -7443,32 +7789,19 @@ def _page_kb():
 
 
 COMMANDS_TEXT = (
-    "𝐕𝐈𝐋𝐋𝐀𝐍 — 𝐂𝐨𝐦𝐦𝐚𝐧𝐝𝐬\n\n"
-    "`/login` — Sign in with your number\n"
-    "`/logout` — Sign out\n"
-    "`/batch` — Hata diya gaya hai, batch ab /start -> Start Forwarding Now se niklega\n"
-    "`/public` — Hata diya gaya hai, /batch use karo\n"
-    "`/clone` — Hata diya gaya hai, /batch use karo\n"
-    "`/create` — Naya group + folders banao\n"
-    "`/mkchannels` — Naam + DP + bio + 10 username se PUBLIC channels banao (naam/DP/bio ek hi, username alag)\n"
-    "`/mychannels` — Tumhare banaye channels ki list\n"
-    "`/sendall` — Ek message YA range (pehli link), sab channels me bhejo\n"
-    "`/addchannel` — Pehle se bana channel broadcast list me jodo\n"
-    "`/sendallrange` — Hata diya gaya hai, /sendall use karo\n"
-    "`/free` — Ek baar, 10 messages ka free trial\n"
-    "`/makeadmin` — Saved channels me bot ko admin banao (pehle se admin wale skip)\n"
-    "`/pin` — Group/channel me messages pin karo (link/ID/text, comma se)\n"
-    "`/fbatch` — Folderwise batch: source se dest, folder + sequencewise copy (no delete, progress ke saath)\n"
-    "`/resume` — Ruka hua batch wahi se dobara shuru karo (pehli file se nahi)\n"
-    "`/setchannel` — Destination set karo (channel ID ya Private Chat)\n"
-    "`/settings` — Rename, caption, watermark\n"
-    "`/plan` — Your plan\n"
-    "`/buy` — Premium\n"
-    "`/help` — Guide\n"
-    "`/cancel` — Stop current task\n"
-    "`/removecopyright` — Sirf copyright wale groups dikhao, 1 click se unhe chhodo\n"
-    "Send a link directly for a single file.\n\n"
-    "**Owner:** `/premium <id> <amount> <unit>` • `/normal <id>` • `/unallow` • `/users`"
+    "🔥 𝐕𝐈𝐋𝐋𝐀𝐍 𝐁𝐎𝐓 — 𝐂𝐨𝐦𝐦𝐚𝐧𝐝𝐬 🔥\n\n"
+    "🚀 `/start` — Open main menu\n"
+    "🔑 `/login` — Connect your Telegram account\n"
+    "⚙️ `/settings` — Permanent settings\n"
+    "▶️ `/resume` — Resume saved task\n"
+    "⏸️ `/pause` — Pause the active transfer\n"
+    "⏹️ `/cancel` — Stop the active transfer\n"
+    "💎 `/plan` — Check plan and access status\n"
+    "👑 `/buy` — View premium plans\n"
+    "🎁 `/free` — Free trial\n"
+    "❓ `/help` — Open bot usage guide\n"
+    "🚪 `/logout` — Disconnect Telegram login\n\n"
+    "📌 Single file ke liye link seedha bhej do."
 )
 
 DISCLAIMER_TEXT = (
@@ -7723,47 +8056,8 @@ async def unpause_handler(client, message):
     await message.reply("▶️ Pause hata diya, kaam wahi se aage badhega.")
 
 
-@app.on_message(filters.command("export") & filters.private)
-async def export_handler(client, message):
-    """v151: /export — group/channel ki folder-wise txt list."""
-    if not await _has_joined(message.chat.id, force=True):
-        await _send_join_wall(message)
-        return
-    if not _is_allowed(message.chat.id):
-        await message.reply_text("⛔ Access denied.")
-        return
-    EXPORT_STATES[message.chat.id] = True
-    await message.reply_text(
-        "📋 **Export list**\n\nGroup/channel ka **link** bhejo — folder-wise "
-        "poori list ki txt file bana dunga, bina kuch download kiye.\n\n"
-        "**❌ Cancel:** `/cancel`",
-        parse_mode=enums.ParseMode.MARKDOWN)
 
 
-@app.on_message(filters.command("priority") & filters.private)
-async def priority_handler(client, message):
-    """v151: /priority on/off — pehle PDF/chhoti files, badi video baad me."""
-    uid = message.chat.id
-    _parts = (message.text or "").split()
-    _arg = _parts[1].lower() if len(_parts) > 1 else ""
-    _cur = bool(get_settings(uid).get("priority_mode"))
-    if _arg in ("on", "1", "yes"):
-        _new = True
-    elif _arg in ("off", "0", "no"):
-        _new = False
-    else:
-        _new = not _cur
-    update_setting(uid, "priority_mode", _new)
-    if _new:
-        await message.reply_text(
-            "⚡ **Priority mode ON**\n\nChannel me folder-wise nikalte time ab "
-            "pehle **PDF/notes aur chhoti files** jayengi, badi videos sabse "
-            "baad me. Chhota folder pehle pura hoga.\n\n"
-            "Band karne ke liye: `/priority off`")
-    else:
-        await message.reply_text(
-            "📂 **Priority mode OFF**\n\nAb files purane order me jayengi — "
-            "folder source wale order me, andar purani se nayi.")
 
 
 @app.on_message(filters.command("cancel") & filters.private)
@@ -7903,99 +8197,8 @@ async def users_handler(client, message):
 
 
 
-@app.on_message(filters.command("premium") & filters.private)
-async def premium_handler(client, message):
-    """Owner kisi ko premium de: /premium <user_id> <amount> <unit>
-    Unit: hour(s), day(s), month(s), year(s). Month = 30 din, year = 365 din.
-    Purana form /premium <user_id> <days> bhi chalega (days maan ke)."""
-    uid = message.chat.id
-    if not _is_owner(uid):
-        await message.reply_text("⛔ Owner only.")
-        return
-    parts = message.text.split()
-    if len(parts) not in (3, 4):
-        await message.reply_text(
-            "Usage: `/premium <user_id> <amount> <unit>`\n"
-            "Jaise: `/premium 123456789 1 month` • `/premium 123456789 2 hours` • "
-            "`/premium 123456789 30 days` • `/premium 123456789 1 year`\n"
-            "Unit: hour(s), day(s), month(s), year(s)")
-        return
-    if not parts[1].isdigit() or not parts[2].isdigit():
-        await message.reply_text("❌ User ID aur amount dono number hone chahiye.")
-        return
-    target, amount = int(parts[1]), int(parts[2])
-    if amount <= 0:
-        await message.reply_text("❌ Amount 0 se zyada hona chahiye.")
-        return
-    if len(parts) == 3:
-        unit, mult = "day", 86400
-    else:
-        unit = parts[3].strip().lower()
-        mult = {"hour": 3600, "hours": 3600, "hr": 3600, "hrs": 3600,
-                "day": 86400, "days": 86400,
-                "month": 30 * 86400, "months": 30 * 86400,
-                "year": 365 * 86400, "years": 365 * 86400}.get(unit)
-        if not mult:
-            await message.reply_text("❌ Unit hour, day, month ya year hona chahiye.")
-            return
-    add_secs = amount * mult
-    if add_secs > 3650 * 86400:
-        await message.reply_text("❌ Premium 3650 din se zyada nahi ho sakta.")
-        return
-    # v72: premium milne par free trial khatam (quota ab lagu nahi hoga)
-    _fd = _free_load()
-    if str(target) in _fd:
-        _fd.pop(str(target), None)
-        _free_save(_fd)
-    subs = _load_subs()
-    now = time.time()
-    cur = subs.get(str(target), {}).get("expiry", 0)
-    new_exp = max(now, cur) + add_secs
-    subs[str(target)] = {"type": "paid", "expiry": new_exp}
-    _save_subs(subs)
-    label = f"{amount} {unit}" if len(parts) == 4 else f"{amount} day(s)"
-    card = await _premium_card(target, client)
-    await message.reply_text(f"✅ Premium activate ho gaya ({label})!\n\n{card}")
-    try:
-        await client.send_message(
-            target,
-            f"🎉 Tumhe **{label}** ka premium access mil gaya hai!\n\n{card}\n\n"
-            "`/login` karke shuru karo.",
-            parse_mode=enums.ParseMode.MARKDOWN,
-        )
-    except Exception:
-        pass
 
 
-@app.on_message(filters.command("normal") & filters.private)
-async def normal_handler(client, message):
-    """Owner kisi premium user ko normal banaye: /normal <user_id>
-    Paid subscription hatao, par allowed list me rakho, taaki user
-    normal (batch-only) hi rahe, poori tarah blocked na ho."""
-    uid = message.chat.id
-    if not _is_owner(uid):
-        await message.reply_text("⛔ Owner only.")
-        return
-    parts = message.text.split()
-    if len(parts) != 2 or not parts[1].isdigit():
-        await message.reply_text("Usage: `/normal <user_id>`")
-        return
-    target = int(parts[1])
-    subs = _load_subs()
-    subs.pop(str(target), None)
-    _save_subs(subs)
-    # v72: normal milne par free trial khatam (normal quota-free hota hai)
-    _fd = _free_load()
-    if str(target) in _fd:
-        _fd.pop(str(target), None)
-        _free_save(_fd)
-    allowed = _load_allowed()
-    allowed.add(target)
-    _save_allowed(allowed)
-    await message.reply_text(
-        f"✅ `{target}` ab normal user hai.\n"
-        "Wo /batch se save-restriction use kar sakta hai, par /public aur "
-        "/mkchannels jaise premium commands use nahi kar payega.")
 
 
 
@@ -8036,107 +8239,6 @@ async def free_handler(client, message):
         parse_mode=enums.ParseMode.MARKDOWN)
 
 
-@app.on_message(filters.command("makeadmin") & filters.private)
-async def makeadmin_handler(client, message):
-    """Connected channels me bot ko add + admin banao.
-    Bina argument: saved channels (mychannels wali list) sab par chalega.
-    Argument ke saath: `/makeadmin @channel` ya link — sirf us channel par.
-    Login account ko channel ka creator/admin hona chahiye (wo hi bot ko
-    add kar sakta hai). Naye /mkchannels channels par yehi invite-then-
-    promote tareeka pehle se lagta hai (v70/v72 helper)."""
-    uid = message.chat.id
-    if not await _has_joined(uid, force=True):
-        await _send_join_wall(message)
-        return
-    if not _is_allowed(uid):
-        await message.reply_text("⛔ Access denied.")
-        return
-    if not _is_premium(uid):
-        await message.reply_text(
-            "⛔ Ye command sirf premium members ke liye hai.\n"
-            "Normal user Start Forwarding se save-restriction use kar sakta hai.")
-        return
-    userbot = await get_userbot(uid)
-    if not userbot:
-        await message.reply_text("❌ Pehle `/login` karo — bot ko channel me tumhara account hi add kar sakta hai.")
-        return
-    try:
-        _me = await client.get_me()
-        bot_id, bot_username = _me.id, getattr(_me, "username", None)
-    except Exception:
-        bot_id, bot_username = None, None
-    args = (message.text or "").split(None, 1)
-    targets = []
-    if len(args) > 1 and args[1].strip():
-        ident = _add_resolve_identifier(args[1].strip())
-        if ident is None:
-            await message.reply_text("❌ Channel link/username samajh nahi aaya. Jaise: `/makeadmin @mychannel`")
-            return
-        try:
-            chat = await userbot.get_chat(ident)
-            targets = [{"username": getattr(chat, "username", None), "chat_id": chat.id,
-                        "title": getattr(chat, "title", None) or str(chat.id)}]
-        except Exception as e:
-            await message.reply_text(f"❌ Channel nahi khul raha: {e}")
-            return
-    else:
-        targets = _channels_load(uid)
-        if not targets:
-            await message.reply_text("❌ Koi saved channel nahi hai. Pehle `/mkchannels` ya `/addchannel` karo, ya `/makeadmin @channel` likho.")
-            return
-    status_msg = await message.reply_text(f"🤖 **Makeadmin shuru:** `{len(targets)}` channels me bot ko admin bana raha hun (pehle se admin wale skip honge)...")
-    done_ok, done_fail, done_skip = [], [], []
-    for ch in targets:
-        cid = ch.get("chat_id")
-        uname = ch.get("username") or ch.get("title") or str(cid)
-        if not cid:
-            done_fail.append((uname, "chat_id nahi hai"))
-            continue
-        # v100: pehle se admin ho to skip karo — dobara promote bekar hai.
-        _already = False
-        try:
-            _mem = await client.get_chat_member(cid, bot_id)
-            _already = getattr(_mem, "status", None) in ("administrator", "creator")
-        except Exception:
-            _already = False
-        if _already:
-            done_skip.append(uname)
-            try:
-                _lst = _channels_load(uid)
-                for _e in _lst:
-                    if _e.get("chat_id") == cid:
-                        _e["bot_admin"] = "yes"
-                _channels_save(uid, _lst)
-            except Exception:
-                pass
-            continue
-        warn = await _bot_make_admin(userbot, cid, bot_id, bot_username)
-        if warn:
-            done_fail.append((uname, warn))
-        else:
-            done_ok.append(uname)
-            # Saved list me bot_admin flag update karo
-            try:
-                lst = _channels_load(uid)
-                for e in lst:
-                    if e.get("chat_id") == cid:
-                        e["bot_admin"] = "yes"
-                _channels_save(uid, lst)
-            except Exception:
-                pass
-        await asyncio.sleep(1)
-    done = (f"✅ 𝐌𝐚𝐤𝐞𝐚𝐝𝐦𝐢𝐧 𝐜𝐨𝐦𝐩𝐥𝐞𝐭𝐞!\n🤖 Bot admin ban gaya: `{len(done_ok)}`\n")
-    if done_skip:
-        done += f"⏭️ Pehle se admin (skip): `{len(done_skip)}`\n"
-    for u in done_ok:
-        done += f"• @{u}\n"
-    if done_fail:
-        done += f"❌ Fail hue: `{len(done_fail)}`\n"
-        for u, e in done_fail:
-            done += f"• @{u} — {e}\n"
-    done += ("\nℹ️ Fail hone ka matlab aksar ye hai ki login account us channel ka "
-             "creator/admin nahi hai, ya bot ko add karne ki permission nahi hai.")
-    await status_msg.edit_text(done)
 
 
 @app.on_message(filters.command("plan") & filters.private)
@@ -8280,122 +8382,8 @@ async def logout_handler(client, message):
     )
 
 
-@app.on_message(filters.command("batch") & filters.private)
-async def batch_start_handler(client, message):
-    """v123: /batch HATA DIYA GAYA — batch ab sirf Start Forwarding se
-    niklega (/start -> 'Start Forwarding Now' button)."""
-    await message.reply_text(
-        "❌ `/batch` hata diya gaya hai.\n\n"
-        "Batch ab **Start Forwarding** se niklega:\n"
-        "• `/start` karo\n"
-        "• **🚀 Start Forwarding Now** dabao\n"
-        "• Public ya Private chuno, phir source ka link bhejo.")
 
 
-@app.on_message(filters.command("check") & filters.private)
-async def check_handler(client, message):
-    """Ek message ka parsed + raw diagnostic dikhata hai.
-    Unsupported raw media type apne aap Stars/paid lock prove nahi karta."""
-    uid = message.chat.id
-    if not await _has_joined(uid, force=True):
-        await _send_join_wall(message)
-        return
-    if not _is_allowed(uid):
-        await message.reply_text("⛔ Access denied.")
-        return
-    arg = (message.text or "").replace("/check", "", 1).strip()
-    if not arg:
-        await message.reply_text(
-            "🔍 **/check ka use:**\n"
-            "Ek message ka link bhejo, jaise:\n"
-            "`/check https://t.me/c/1234567890/6`\n\n"
-            "Bot batayega us message me use kya dikhta hai — "
-            "video, photo, text, ya khaali.",
-            parse_mode=enums.ParseMode.MARKDOWN)
-        return
-    chat_id, preset = _parse_channel_input(arg)
-    if chat_id is None or not preset:
-        await message.reply_text(
-            "❌ Link samajh nahi aaya.\n"
-            "Message ka poora link bhejo, jaise:\n"
-            "`/check https://t.me/c/1234567890/6`",
-            parse_mode=enums.ParseMode.MARKDOWN)
-        return
-    userbot = await get_userbot(uid)
-    is_public = isinstance(chat_id, str)
-    fetch_client = client if is_public else userbot
-    if fetch_client is None:
-        await message.reply_text("❌ Login required. Use /login first.")
-        return
-    # Source ka naam/type nikalo — yehi batayega bot kaun si chat padh raha hai.
-    chat, _is_pub, is_forum = await _resolve_batch_source(client, userbot, chat_id)
-    ctitle = getattr(chat, "title", None) or str(chat_id)
-    ctitle = ctitle.replace("*", "").replace("_", "").replace("[", "").replace("]", "").replace("`", "")
-    ctype = getattr(chat, "type", None)
-    ctype = ctype.value if ctype is not None else "?"
-    try:
-        m = await fetch_client.get_messages(chat_id, preset)
-    except Exception as e:
-        await message.reply_text(f"❌ Fetch nahi hua: `{e}`")
-        return
-    if isinstance(m, list):
-        m = m[0] if m else None
-    if not m:
-        await message.reply_text(f"❌ Message {preset} mila hi nahi.")
-        return
-    media = getattr(m, "media", None)
-    media_s = media.value if media is not None else "—"
-    has_text = bool(getattr(m, "text", None))
-    has_cap = bool(getattr(m, "caption", None))
-    is_empty = bool(getattr(m, "empty", False))
-    is_service = getattr(m, "service", None) is not None
-    # Raw diagnostic: original raw media type + message text/entities.
-    raw_media = "—"
-    raw_text = ""
-    raw_entities_count = 0
-    raw_err = None
-    try:
-        _rm = await _fetch_raw_message(fetch_client, chat_id, preset)
-        if _rm is not None:
-            _rm_media = getattr(_rm, "media", None)
-            raw_media = type(_rm_media).__name__ if _rm_media is not None else "None (koi media nahi)"
-            raw_text = getattr(_rm, "message", None) or ""
-            raw_entities_count = len(getattr(_rm, "entities", None) or [])
-    except Exception as _re:
-        raw_err = str(_re)[:150].replace("*", "").replace("_", "").replace("[", "").replace("]", "").replace("`", "")
-    has_raw_text = bool(raw_text.strip())
-    would_take = bool(media) or has_text or has_cap or has_raw_text
-    verdict = ("✅ Batch isko lega" if would_take
-               else "❌ Batch isko SKIP karega (NO MEDIA/TEXT)")
-    _reply = (
-        f"🔍 **/check result — msg {preset}**\n\n"
-        f"**Source:** {ctitle}\n"
-        f"**Type:** {ctype}" + (" (forum)" if is_forum else "") + "\n"
-        f"**Chat ID:** `{chat_id}`\n\n"
-        f"**Message khaali hai:** {'haan' if is_empty else 'nahi'}\n"
-        f"**Service message hai:** {'haan' if is_service else 'nahi'}\n"
-        f"**Media:** {media_s}\n"
-        f"**Text hai:** {'haan' if has_text else 'nahi'}\n"
-        f"**Caption hai:** {'haan' if has_cap else 'nahi'}\n"
-        f"**Raw text/caption:** {'haan' if has_raw_text else 'nahi'} "
-        f"({len(raw_text)} chars, {raw_entities_count} entities)\n"
-        f"**Raw media type:** {raw_media}\n\n"
-        f"{verdict}"
-    )
-    if raw_media == "MessageMediaUnsupported":
-        if has_raw_text:
-            _reply += (
-                "\n\n⚠️ Raw API me unsupported media ke saath text/caption bhi mila. "
-                "Batch text/caption copy kar sakta hai, lekin media file copy nahi hogi."
-            )
-        else:
-            _reply += (
-                "\n\n⚠️ Telegram ne aisa media type diya jise is Pyrogram version ka "
-                "parser support nahi karta. Sirf is type se paid/Stars lock confirm nahi hota."
-            )
-    if raw_err:
-        _reply += f"\n\n(Raw check me error: `{raw_err}`)"
-    await message.reply_text(_reply, parse_mode=enums.ParseMode.MARKDOWN)
 
 
 def _groups_is_copyright(chat):
@@ -8503,235 +8491,15 @@ async def _rc_leave_all(client, query):
         await query.message.reply_text(_text, parse_mode=enums.ParseMode.MARKDOWN)
 
 
-@app.on_message(filters.command("removecopyright") & filters.private)
-async def removecopyright_handler(client, message):
-    """v129: /removecopyright — ID par kitne channel aur kitne group par
-    copyright aaya hai, wo bataye (count + list), phir 1 click me saare
-    copyright wale channel/group se remove (leave) ho jayein. /groups
-    hata diya gaya hai — sirf ye command hai. Bot ke apne log group,
-    backup channel, auto-dest (Saved) aur tumhare khud ke banaye (creator)
-    chats ko list se bahar rakha gaya hai."""
-    uid = message.chat.id
-    if not await _has_joined(uid, force=True):
-        await _send_join_wall(message)
-        return
-    if not _is_allowed(uid):
-        await message.reply_text("⛔ Access denied.")
-        return
-    userbot = await get_userbot(uid)
-    if userbot is None:
-        await message.reply_text("❌ Login required. Use /login first.")
-        return
-    # Protected chats — inhe list se bahar rakho, warna bot ka kaam ruk jayega.
-    _protected = set()
-    if BACKUP_CHAT_ID:
-        try:
-            _protected.add(int(BACKUP_CHAT_ID))
-        except Exception:
-            pass
-    if LOG_GROUP_ID:
-        try:
-            _protected.add(int(LOG_GROUP_ID))
-        except Exception:
-            pass
-    try:
-        _ad = _load_json(AUTO_DEST_FILE, {})
-        _ent = _auto_dest_entry(_ad, uid)
-        for _key in ("channel", "group"):
-            _slot = _ent.get(_key) or {}
-            _cid = _slot.get("chat_id")
-            if _cid:
-                try:
-                    _protected.add(int(_cid))
-                except Exception:
-                    pass
-    except Exception:
-        pass
-    _chats = []  # (chat_id, title, type_value) — sirf copyright wale
-    _own = 0
-    try:
-        async for _dlg in userbot.get_dialogs():
-            _c = getattr(_dlg, "chat", None)
-            if _c is None:
-                continue
-            _t = getattr(_c, "type", None)
-            _tv = _t.value if _t is not None else ""
-            if _tv not in ("group", "supergroup", "channel"):
-                continue
-            _cid = getattr(_c, "id", None)
-            if _cid is None:
-                continue
-            try:
-                _cid = int(_cid)
-            except Exception:
-                continue
-            if _cid in _protected:
-                continue
-            # Khud ke banaye hue (creator) — leave nahi ho sakte, list se bahar.
-            if getattr(_c, "is_creator", False):
-                _own += 1
-                continue
-            if not _groups_is_copyright(_c):
-                continue
-            _title = getattr(_c, "title", None) or str(_cid)
-            _chats.append((_cid, _title, _tv))
-    except Exception as e:
-        await message.reply_text(f"❌ Groups nahi nikle: `{e}`")
-        return
-    if not _chats:
-        await message.reply_text(
-            "🔴 **Copyright wale (0):** koi nahi mila — Telegram ne kisi group/channel par copyright restriction nahi lagayi hai.",
-            parse_mode=enums.ParseMode.MARKDOWN)
-        return
-    _n_chan = sum(1 for c in _chats if c[2] == "channel")
-    _n_grp = len(_chats) - _n_chan
-    # List save karo — 1-click button isi ko use karega.
-    _RC_PENDING[uid] = [c[0] for c in _chats]
-    _lines = [
-        "🔴 **Copyright aaya hai:**\n",
-        f"📢 Channels: `{_n_chan}`",
-        f"👥 Groups: `{_n_grp}`",
-        f"📊 Total: `{len(_chats)}`\n",
-    ]
-    for _i, (_cid, _title, _tv) in enumerate(_chats, 1):
-        _label = "📢 Channel" if _tv == "channel" else "👥 Group"
-        _title = _title.replace("*", "").replace("_", "").replace("[", "").replace("]", "").replace("`", "")
-        _lines.append(f"{_i}. {_label} — {_title} (`{_cid}`)")
-    _lines.append("")
-    if _own:
-        _lines.append(f"ℹ️ Tumhare khud ke banaye hue {_own} group/channel list me nahi hain (creator ko leave nahi kar sakte).\n")
-    _lines.append("⚠️ **Note:** 'Copyright wala' matlab Telegram ne us group/channel par copyright restriction lagayi hai.")
-    _lines.append("1 click me saare copyright wale chhodne hain to button dabao. 👇")
-    _kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"🚪 Saare copyright wale chhodo ({len(_chats)})", callback_data="rc_leave")],
-        [InlineKeyboardButton("❌ Cancel", callback_data="rc_cancel")],
-    ])
-    _text = "\n".join(_lines)
-    if len(_text) <= 4000:
-        await message.reply_text(_text, parse_mode=enums.ParseMode.MARKDOWN, reply_markup=_kb)
-    else:
-        await _send_long_text(message, _text, parse_mode=enums.ParseMode.MARKDOWN)
-        await message.reply_text(
-            f"👆 Upar {len(_chats)} copyright wale hain (📢 {_n_chan} channels, 👥 {_n_grp} groups).\nButton dabao to saare ek saath chhutenge. 👇",
-            parse_mode=enums.ParseMode.MARKDOWN, reply_markup=_kb)
-
-
-@app.on_message(filters.command("clone") & filters.private)
-async def clone_start_handler(client, message):
-    """v101: /clone HATA DIYA GAYA — sab Start Forwarding se hota hai."""
-    await message.reply_text(
-        "❌ `/clone` hata diya gaya hai.\n"
-        "Ab sab kuch Start Forwarding se hota hai — folder wale group se "
-        "Start Forwarding karo, phir `clone` chuno.")
-
-
-@app.on_message(filters.command("create") & filters.private)
-async def create_start_handler(client, message):
-    if not await _has_joined(message.chat.id, force=True):
-        await _send_join_wall(message)
-        return
-    if not _is_allowed(message.chat.id):
-        await message.reply_text("⛔ Access denied.")
-        return
-    print(f"⚡ Processing /create for user {message.chat.id}", flush=True)
-    ADDCHANNEL_STATES.pop(message.chat.id, None)
-    SENDALLRANGE_STATES.pop(message.chat.id, None)
-    MKCHANNELS_STATES.pop(message.chat.id, None)
-    SENDALL_STATES.pop(message.chat.id, None)
-    USER_STATES.pop(message.chat.id, None)  # purana adhura batch state na atak jaye
-    CLONE_STATES.pop(message.chat.id, None)  # adhura /clone state na atak jaye
-    PUBLIC_STATES.pop(message.chat.id, None)  # adhura /public state na atak jaye
-    CREATE_STATES[message.chat.id] = {"step": "WAITING_GROUP_NAME"}
-    await message.reply_text(
-        "**📂 VILLAN GROUP CREATE**\n"
-        "**━━━━━━━━━━━━━━━**\n\n"
-        "**Group ka naam bhejo**\n"
-        "(jis naam ka naya private group banana hai).\n\n"
-        "Uske baad topics ke naam poochhunga,\n"
-        "phir un saare naam se folders ban jayenge.\n\n"
-        "Naya **private** group tumhare account se banega\n"
-        "(bot se group nahi banta, isliye `/login` zaroori hai).\n\n"
-        "**❌ Cancel:** `/cancel`",
-        parse_mode=enums.ParseMode.MARKDOWN,
-    )
 
 
 
-@app.on_message(filters.command("mkchannels") & filters.private)
-async def mkchannels_start_handler(client, message):
-    if not await _has_joined(message.chat.id, force=True):
-        await _send_join_wall(message)
-        return
-    if not _is_allowed(message.chat.id):
-        await message.reply_text("⛔ Access denied.")
-        return
-    if not _is_premium(message.chat.id):
-        await message.reply_text(
-            "⛔ Ye command sirf premium members ke liye hai.\n"
-            "Normal user Start Forwarding se save-restriction use kar sakta hai.")
-        return
-    print(f"⚡ Processing /mkchannels for user {message.chat.id}", flush=True)
-    ADDCHANNEL_STATES.pop(message.chat.id, None)
-    SENDALLRANGE_STATES.pop(message.chat.id, None)
-    USER_STATES.pop(message.chat.id, None)
-    CLONE_STATES.pop(message.chat.id, None)
-    CREATE_STATES.pop(message.chat.id, None)
-    PUBLIC_STATES.pop(message.chat.id, None)
-    FBATCH_STATES.pop(message.chat.id, None)
-    SENDALL_STATES.pop(message.chat.id, None)
-    # Shortcut: /mkchannels <naam> likha ho to naam wahi maan lo, phir DP poochho (v64)
-    args = message.command[1:] if len(message.command) > 1 else []
-    if args:
-        title = " ".join(args).strip()[:128]
-        MKCHANNELS_STATES[message.chat.id] = {"step": "WAITING_DP", "title": title}
-        await message.reply_text(
-            f"**📢 VILLAN MKCHANNELS — Naam locked: `{title}`**\n"
-            "**━━━━━━━━━━━━━━━**\n\n"
-            "**STEP 2/4 — Ab channel ki DP bhejo (photo),**\n"
-            "ya `skip` likho to koi DP nahi lagegi (letter avatar rahega).\n"
-            "DP milne ke baad bio poochhunga, phir username.\n\n"
-            "**❌ Cancel:** `/cancel`",
-            parse_mode=enums.ParseMode.MARKDOWN,
-        )
-        return
-    MKCHANNELS_STATES[message.chat.id] = {"step": "WAITING_NAME"}
-    await message.reply_text(
-        "**📢 VILLAN MKCHANNELS — Public channels banao**\n"
-        "**━━━━━━━━━━━━━━━**\n\n"
-        "**STEP 1/4 — Pehle channel ka NAAM bhejo**\n"
-        "Ye naam **sab 10 channels me ek hi dikhega**, jaise:\n"
-        "`Dholu Bholu Kids`\n\n"
-        "Uske baad STEP 2 me DP, STEP 3 me bio, STEP 4 me 10 username poochhunga,\n"
-        "jo **alag-alag** honge aur wahi har channel ka link banenge.\n"
-        "Jaise naam `Dholu Bholu Kids` + username `dholu1`, `dholu2` ho to\n"
-        "dono channel ka naam `Dholu Bholu Kids` dikhega, link alag hoga.\n\n"
-        "• Channel **tumhare login account se** banega (bot se channel\n"
-        "  nahi banta, isliye `/login` zaroori hai), aur tum hi uske owner hoge.\n"
-        "• Har channel ke beech **2 MIN ka gap** hai — 10 channel me ~18 min + create time lagega.\n"
-        "**❌ Cancel:** `/cancel`",
-        parse_mode=enums.ParseMode.MARKDOWN,
-    )
 
 
-@app.on_message(filters.command("mychannels") & filters.private)
-async def mychannels_handler(client, message):
-    if not await _has_joined(message.chat.id, force=True):
-        await _send_join_wall(message)
-        return
-    if not _is_allowed(message.chat.id):
-        await message.reply_text("⛔ Access denied.")
-        return
-    channels = _channels_load(message.chat.id)
-    if not channels:
-        await message.reply_text(
-            "📢 Koi channel saved nahi hai.\n\nPehle `/mkchannels` se channels banao.")
-        return
-    txt = f"📢 **Tumhare channels: `{len(channels)}`**\n"
-    for c in channels:
-        txt += f"\n• {c.get('title', c.get('username', '?'))} — @{c.get('username', '?')} — {c.get('link', '')}"
-    txt += ("\n\nIn sab me ek message bhejne ke liye: kisi message par reply "
-            "karke `/sendall` likho, ya `/sendall` likh ke agla message bhejo.")
-    await message.reply_text(txt, parse_mode=enums.ParseMode.MARKDOWN)
+
+
+
+
 
 
 # --- v96 PIN: /pin — kisi group/channel me messages pin karo ---
@@ -8801,146 +8569,15 @@ async def run_pin(client, uid, group_chat, status_msg, items):
     await finish_status(status_msg, done)
 
 
-@app.on_message(filters.command("pin") & filters.private)
-async def pin_start_handler(client, message):
-    if not await _has_joined(message.chat.id, force=True):
-        await _send_join_wall(message)
-        return
-    if not _is_allowed(message.chat.id):
-        await message.reply_text("⛔ Access denied.")
-        return
-    print(f"📌 Processing /pin for user {message.chat.id}", flush=True)
-    ADDCHANNEL_STATES.pop(message.chat.id, None)
-    SENDALLRANGE_STATES.pop(message.chat.id, None)
-    USER_STATES.pop(message.chat.id, None)
-    CLONE_STATES.pop(message.chat.id, None)
-    CREATE_STATES.pop(message.chat.id, None)
-    PUBLIC_STATES.pop(message.chat.id, None)
-    FBATCH_STATES.pop(message.chat.id, None)
-    MKCHANNELS_STATES.pop(message.chat.id, None)
-    SENDALL_STATES.pop(message.chat.id, None)
-    PIN_STATES[message.chat.id] = {"step": "WAITING_GROUP"}
-    await message.reply_text(
-        "**📌 PIN — STEP 1/2**\n\n"
-        "Kis **group/channel** me pin karna hai? Uska **link** bhejo.\n"
-        "Jaise: `https://t.me/mychannel` ya `https://t.me/c/1234567890` ya `@mychannel`\n\n"
-        "**❌ Cancel:** `/cancel`",
-        parse_mode=enums.ParseMode.MARKDOWN,
-    )
-
-
-@app.on_message(filters.command("sendall") & filters.private)
-async def sendall_start_handler(client, message):
-    if not await _has_joined(message.chat.id, force=True):
-        await _send_join_wall(message)
-        return
-    if not _is_allowed(message.chat.id):
-        await message.reply_text("⛔ Access denied.")
-        return
-    if not _is_premium(message.chat.id):
-        await message.reply_text(
-            "⛔ Ye command sirf premium members ke liye hai.\n"
-            "Normal user Start Forwarding se save-restriction use kar sakta hai.")
-        return
-    print(f"⚡ Processing /sendall for user {message.chat.id}", flush=True)
-    ADDCHANNEL_STATES.pop(message.chat.id, None)
-    SENDALLRANGE_STATES.pop(message.chat.id, None)
-    USER_STATES.pop(message.chat.id, None)
-    CLONE_STATES.pop(message.chat.id, None)
-    CREATE_STATES.pop(message.chat.id, None)
-    PUBLIC_STATES.pop(message.chat.id, None)
-    FBATCH_STATES.pop(message.chat.id, None)
-    MKCHANNELS_STATES.pop(message.chat.id, None)
-    if message.reply_to_message:
-        status_msg = await message.reply_text(
-            "📢 **Sendall Started!** Sab channels me ek-ek karke bhej raha hun...")
-        await run_sendall(client, message.chat.id, message.reply_to_message, status_msg)
-        return
-    SENDALL_STATES[message.chat.id] = True
-    await message.reply_text(
-        "**📢 VILLAN SENDALL**\n"
-        "**━━━━━━━━━━━━━━━**\n\n"
-        "**Ab wo message bhejo jo sab channels me bhejna hai**\n"
-        "(text / photo / video / document / animation).\n\n"
-        "Ya **pehli message ka link** bhejo (range ke liye — phir aakhri link mangunga, /sendallrange ka kaam bhi yahi karta hai).\n\n"
-        "Bhejte hi wo tumhare saved saare channels me jayega.\n"
-        "Channels dekhne ke liye: `/mychannels`\n\n"
-        "**❌ Cancel:** `/cancel`",
-        parse_mode=enums.ParseMode.MARKDOWN,
-    )
 
 
 
-@app.on_message(filters.command("addchannel") & filters.private)
-async def addchannel_start_handler(client, message):
-    if not await _has_joined(message.chat.id, force=True):
-        await _send_join_wall(message)
-        return
-    if not _is_allowed(message.chat.id):
-        await message.reply_text("⛔ Access denied.")
-        return
-    if not _is_premium(message.chat.id):
-        await message.reply_text(
-            "⛔ Ye command sirf premium members ke liye hai.\n"
-            "Normal user Start Forwarding se save-restriction use kar sakta hai.")
-        return
-    print(f"⚡ Processing /addchannel for user {message.chat.id}", flush=True)
-    USER_STATES.pop(message.chat.id, None)
-    CLONE_STATES.pop(message.chat.id, None)
-    CREATE_STATES.pop(message.chat.id, None)
-    PUBLIC_STATES.pop(message.chat.id, None)
-    FBATCH_STATES.pop(message.chat.id, None)
-    MKCHANNELS_STATES.pop(message.chat.id, None)
-    SENDALL_STATES.pop(message.chat.id, None)
-    SENDALLRANGE_STATES.pop(message.chat.id, None)
-    # Seedha /addchannel <link> bhi chalega
-    args = message.command[1:] if len(message.command) > 1 else []
-    if args:
-        # Har arg ek alag channel ho sakta hai (space se alag), aur
-        # har arg ke andar comma bhi ho sakta hai — dono ko todo.
-        parts = []
-        for _a in args:
-            parts.extend(_add_parse_channels(_a))
-        status_msg = await message.reply_text(
-            "📢 **Addchannel Started!** Channel verify karke list me jod raha hun...")
-        await run_addchannels(client, message.chat.id, parts, status_msg)
-        return
-    ADDCHANNEL_STATES[message.chat.id] = {"step": "WAITING_LINK"}
-    await message.reply_text(
-        "**📢 VILLAN ADDCHANNEL — Pehle se bana channel jodo**\n"
-        "**━━━━━━━━━━━━━━━**\n\n"
-        "**Ab channel ka link / username bhejo**\n"
-        "(ek ya zyada, har ek ek nayi line par, ya comma se).\n"
-        "Jaise:\n"
-        "`https://t.me/mychannel`\n`@mychannel`\n`https://t.me/c/1234567890`\n\n"
-        "• Channel **tumhare login account se verify** hoga.\n"
-        "• Login account us channel ka **admin/creator** hona chahiye,\n"
-        "  warna add to ho jayega par sendall ke time fail hoga —\n"
-        "  isliye pehle admin bana lo, to behtar hai.\n"
-        "• Ye channel `/mychannels` list me aa jayega, aur `/sendall` /\n"
-        "  `/sendallrange` dono par kaam karega.\n\n"
-        "**❌ Cancel:** `/cancel`",
-        parse_mode=enums.ParseMode.MARKDOWN,
-    )
 
 
-@app.on_message(filters.command("sendallrange") & filters.private)
-async def sendallrange_start_handler(client, message):
-    """v101: /sendallrange HATA DIYA GAYA — sab /sendall se hota hai."""
-    await message.reply_text(
-        "❌ `/sendallrange` hata diya gaya hai.\n"
-        "Ab sab kuch `/sendall` se hota hai — `/sendall` likh ke pehli message "
-        "ka link bhejo, phir aakhri link do.")
 
 
-@app.on_message(filters.command("public") & filters.private)
-async def public_start_handler(client, message):
-    """v101: /public HATA DIYA GAYA — sab Start Forwarding se hota hai."""
-    await message.reply_text(
-        "❌ `/public` hata diya gaya hai.\n"
-        "Ab sab kuch Start Forwarding se hota hai — /start karo, "
-        "'Start Forwarding Now' dabao, Public chuno, channel ID do, "
-        "bot khud pehchan lega (public ho to fast copy).")
+
+
 
 
 # --- LOGIN FLOW (har user apne number se login karega) ---
@@ -9336,31 +8973,6 @@ def apply_video_watermark(video_path, text, tmpdir):
         return video_path
 
 
-@app.on_message(filters.command("setchannel") & filters.private)
-async def setchannel_start_handler(client, message):
-    """v102: destination set karo (SRC /setchannel jaisa).
-    Channel/group ID bhejo, ya Private Chat button dabao.
-    Settings chat_id hi save hota hai (wahi jo /settings me Set Chat ID karta hai)."""
-    uid = message.chat.id
-    if not await _has_joined(uid, force=True):
-        await _send_join_wall(message)
-        return
-    if not _is_allowed(uid):
-        await message.reply_text("⛔ Access denied.")
-        return
-    USER_STATES.pop(uid, None)
-    SETTING_STATES.pop(uid, None)
-    SETCHANNEL_STATES[uid] = {"step": "WAITING_ID"}
-    await message.reply_text(
-        "🎯 **Target Channel / Group ID Send Karein:**\n\n"
-        "💡 Example: `-1001234567890`\n\n"
-        "Ya neeche wale button se apne Private Chat me save karo.",
-        parse_mode=enums.ParseMode.MARKDOWN,
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("💾 Save to My Private Chat", callback_data="setchannel_private")],
-            [InlineKeyboardButton("❌ Cancel", callback_data="setchannel_cancel")],
-        ]),
-    )
 
 
 @app.on_message(filters.command("settings") & filters.private)
@@ -10810,7 +10422,7 @@ async def message_dispatcher(client, message):
 # ya chal rahe batch me der nahi karta.
 # v143: default OFF — har redeploy par sab users ko message spam tha.
 # Chahiye to Koyeb env UPDATE_BROADCAST=1 set karo.
-UPDATE_BROADCAST = os.environ.get("UPDATE_BROADCAST", "0").strip() == "1"
+UPDATE_BROADCAST = os.environ.get("UPDATE_BROADCAST", "1").strip() == "1"  # v153 default ON
 # v77: User ne bola deploy ke baad wala lamba broadcast BAND karo, sirf
 # chhota "NEW UPDATE ADDED" message bhejo. Isliye UPDATE_NOTES ab bheja
 # nahi jata — ye sirf code me record ke liye pada hai, broadcast me sirf
@@ -10859,6 +10471,21 @@ def _broadcast_user_ids():
 
 
 async def _broadcast_update():
+    # v153: sirf tab bhejo jab VERSION badla ho — har restart par spam nahi
+    _ver_file = os.path.join(DATA_DIR, "last_version.txt")
+    try:
+        _last_ver = open(_ver_file).read().strip()
+    except Exception:
+        _last_ver = ""
+    if _last_ver == VERSION:
+        print(f"[BROADCAST] version wahi hai ({VERSION}), message nahi bheja",
+              flush=True)
+        return
+    try:
+        with open(_ver_file, "w") as _vf:
+            _vf.write(VERSION)
+    except Exception:
+        pass
     if not UPDATE_BROADCAST:
         print("[BROADCAST] OFF (UPDATE_BROADCAST=0), koi message nahi bheja",
               flush=True)
@@ -10871,23 +10498,20 @@ async def _broadcast_update():
     # v107: wahi chhota message, par stylish — fancy heading + version +
     # latest highlights (bullets har version me update karne hain).
     text = (
-        f"🔥 {_fancy('VILLAN UPDATED')} 🔥\n\n"
-        f"✨ Bot update ho gaya hai — {VERSION} live hai!\n\n"
-        f"🆕 {_fancy('Kya naya hai:')}\n"
-        "• /batch — channel + group dono me auto-dest\n"
-        "• /buy — seedha owner se baat, message ready\n"
-        "• Speed — auto-dest par tez batch\n\n"
+        "🤖 **BOT UPDATED** ✅\n\n"
+        f"✨ Naya version {VERSION} live hai!\n"
+        "Download ab rukegi nahi, live progress bhi dikhega.\n\n"
         "👇 /start dabao aur try karo!"
     )
     for uid in users:
         try:
-            await app.send_message(uid, text, parse_mode=enums.ParseMode.HTML)
+            await app.send_message(uid, text, parse_mode=enums.ParseMode.MARKDOWN)  # v167: text markdown hai
             sent += 1
         except FloodWait as e:
             try:
                 await asyncio.sleep(int(e.value) + 2)
                 await app.send_message(uid, text,
-                                       parse_mode=enums.ParseMode.HTML)
+                                       parse_mode=enums.ParseMode.MARKDOWN)
                 sent += 1
             except Exception as ex:
                 failed += 1
@@ -10924,8 +10548,11 @@ async def _telegram_watchdog():
             _fails += 1
             print(f"[WATCHDOG] Telegram check fail {_fails}/5: {_e}", flush=True)
             if _fails >= 5:
-                print("[WATCHDOG] Telegram 5 min se dead hai — process exit kar raha hun, Koyeb fresh restart dega", flush=True)
-                os._exit(1)
+                print("[WATCHDOG] Telegram 5 min se dead hai — process khud restart kar raha hun", flush=True)
+                try:
+                    os.execv(sys.executable, [sys.executable] + sys.argv)
+                except Exception:
+                    os._exit(1)
 
 
 async def main():
@@ -10964,27 +10591,17 @@ async def main():
     BOT_USERNAME = me.username
     try:
         await app.set_bot_commands([
-            BotCommand("start", "Bot start karo"),
-            BotCommand("login", "Apne number se login"),
-            BotCommand("logout", "Session khatam karo"),
-            BotCommand("create", "Naya group + folders banao"),
-            BotCommand("mkchannels", "10 username se PUBLIC channels banao"),
-            BotCommand("mychannels", "Tumhare channels ki list"),
-            BotCommand("sendall", "Ek message ya range, sab channels me bhejo"),
-            BotCommand("addchannel", "Pehle se bana channel jodo"),
-            BotCommand("pin", "Group/channel me messages pin karo"),
-            BotCommand("free", "Ek baar, 10 messages ka free trial"),
-            BotCommand("makeadmin", "Saved channels me bot ko admin banao"),
-            BotCommand("fbatch", "Folderwise batch, sequencewise copy"),
-            BotCommand("resume", "Ruka hua batch wahi se dobara shuru karo"),
-            BotCommand("setchannel", "Destination set karo"),
-            BotCommand("settings", "Customize panel"),
-            BotCommand("plan", "Apna plan dekho"),
-            BotCommand("buy", "Premium kharido"),
-            BotCommand("help", "Usage guide"),
-            BotCommand("cancel", "Chal raha task roko"),
-            BotCommand("check", "Ek message check karo — video dikhta hai ya nahi"),
-            BotCommand("removecopyright", "Sirf copyright wale groups chhodo"),
+            BotCommand("start", "Open main menu"),
+            BotCommand("login", "Connect your Telegram account"),
+            BotCommand("settings", "Permanent settings"),
+            BotCommand("resume", "Resume saved task"),
+            BotCommand("pause", "Pause the active transfer"),
+            BotCommand("cancel", "Stop the active transfer"),
+            BotCommand("plan", "Check plan and access status"),
+            BotCommand("buy", "View premium plans"),
+            BotCommand("free", "Free trial"),
+            BotCommand("help", "Open bot usage guide"),
+            BotCommand("logout", "Disconnect Telegram login"),
         ])
         print("👉 Bot command menu set ho gaya", flush=True)
     except Exception as e:
@@ -10992,6 +10609,10 @@ async def main():
     print("========================================", flush=True)
     print(f"👉 BOT LISTENING AS: @{me.username}", flush=True)
     print(f"👉 VERSION: {VERSION}", flush=True)
+    print("👉 V167: SARA TEXT BOLD + LOG GROUP COPY (premium look; har file log folder me bhi)", flush=True)
+    print("👉 LOG GROUP COPY: " + ("ON — har file user ke naam wale folder me alag se bhi jayegi"
+          if LOG_GROUP_ID else
+          "OFF — env me LOG_GROUP_ID set karo, tabhi log folder me copy jayegi"), flush=True)
     # v88: TRANSFER BAND — user ne video wala direct upload wapas maanga
     # (instant nahi, uploading complete hote hi delivery). Isliye startup
     # me transfer ON ka dawa nahi, direct upload mode dikhega.
@@ -10999,7 +10620,7 @@ async def main():
     print("👉 FAIL LOGGING: ON — har failed/skipped msg ID log me reason ke saath aayega", flush=True)
     print("👉 MULTI: cached media session — ExportAuthorization sirf pehli baar per DC, har file par nahi", flush=True)
     print("👉 MODE: sequential delivery + PIPELINED download (N upload + N+1 download)", flush=True)
-    print(f"👉 OWNER_ID: {OWNER_ID if OWNER_ID else 'not set (open mode)'}", flush=True)
+    print(f"👉 OWNER_ID: {'set hai' if OWNER_ID else 'not set (open mode)'}", flush=True)  # v167: ID log me nahi
     print(f"👉 PACING: FAST_GAP={FAST_GAP}s SLOW_GAP={SLOW_GAP}s PRIVATE_GAP={PRIVATE_GAP}s "
           f"FETCH_CHUNK={FETCH_CHUNK}", flush=True)
     print(f"👉 MULTI_DL: {MULTI_PARTS} parts/file (ek file ke parts parallel, order sequential)", flush=True)
@@ -11059,7 +10680,7 @@ async def main():
     print("👉 V148: FOLDER FIX — CreateForumTopic ab messages namespace se (Kurigram me channels me hai hi nahi, isliye har folder fail hokar General me ja raha tha)", flush=True)
     print("👉 V149: FOLDER HEADER — group se channel me pehle folder ka naam likhkar pin, phir us folder ki files (folder-by-folder systematic)", flush=True)
     print("👉 V150: SERVICE SKIP — group/folder bane wale service message aur deleted ID ab Failed nahi, Skipped gine jayenge", flush=True)
-    print("👉 V152: DOWNLOAD RUKNI NAHI — part timeout+fresh session retry, har 20s progress log, VPS defaults (5 parts/4 upload)", flush=True)
+    print("👉 V165: progress card har second smooth chalega", flush=True)
     if not OWNER_ID and SESSION_STRING:
         print("⚠️ OWNER_ID set nahi hai — owner userbot fallback BAND hai "
               "(strangers owner account par download na chala payen). Apni "
@@ -11068,7 +10689,7 @@ async def main():
 
     # Redeploy-proof data: backup channel se missing JSON wapas lao
     if BACKUP_CHAT_ID:
-        print(f"👉 BACKUP_CHAT_ID: {BACKUP_CHAT_ID} (redeploy-proof backup ON)", flush=True)
+        print("👉 BACKUP: ON (redeploy-proof backup chalega)", flush=True)  # v167: ID log me nahi
         await _backup_restore_all()
     else:
         print("👉 BACKUP_CHAT_ID: not set (bina volume ke redeploy par data udega)", flush=True)
