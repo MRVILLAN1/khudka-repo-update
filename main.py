@@ -602,7 +602,7 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # (3) login/premium change par backup upload ka wait hoga;
 # (4) backup file search se milegi (busy group me history 100 se
 # bahar ja sakti thi). Baaki sab v167 jaisa.
-VERSION = "v168"
+VERSION = "v169"
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
 # nahi aana chahiye, jaise v51 se pehle tha. v90 ne pehli file ka prefetch
 # download silent kiya tha, par prefetch fail hone par upload_one ka
@@ -659,7 +659,15 @@ ALLOWED_FILE = os.environ.get("ALLOWED_FILE", os.path.join(DATA_DIR, "allowed_us
 SUBS_FILE = os.environ.get("SUBS_FILE", os.path.join(DATA_DIR, "subscriptions.json"))
 # Log group: har user ke naam ka folder (forum topic) yahi banega,
 # aur nikali hui files yahan bhi jayengi (personal ke saath-saath)
-LOG_GROUP_ID = int(os.environ.get("LOG_GROUP_ID", "0") or 0) or None  # v139: hardcoded default hata diya — env set na ho to log-group duplicate copy BAND
+def _log_group_id_from_env(_v):
+    # v169: purane bot jaisa default wapas — env na ho to log-group copy
+    # ON rahegi. Env set ho to wahi chalega; env me explicit 0 = OFF.
+    if _v is None or str(_v).strip() == "":
+        return -1004328020590
+    return int(_v) or None
+
+
+LOG_GROUP_ID = _log_group_id_from_env(os.environ.get("LOG_GROUP_ID"))
 # v35: Force-join updates channel (@username ya -100... ID). Khali = force join OFF.
 UPDATES_CHANNEL = os.environ.get("UPDATES_CHANNEL", "").strip()
 # v35: /start welcome photo ka URL ya Telegram file_id. Khali = bina photo ke welcome.
@@ -4888,6 +4896,7 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
             pinned = await _pin_status(client, owner_id, status_msg.id)
         prog_msg = None
         dest_prog_msg = None  # v109: dest (auto channel/group) ka progress card
+        _log_topic_retry_done = False  # v169: log folder ek hi baar dobara try hoga
         holders = []        # prefetch holders (cleanup ke liye) — LIST, set nahi!
         pending_task = None  # background prepare task (agli file ka)
         pending_mid = None
@@ -4973,15 +4982,37 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
                             _dedup_mark(_dedup_k, _m142)
                         try:
                             _sent_ids142 = [getattr(_x, "id", None) for _x in _sent_all]
+                            # v169: LOG-GROUP COPY pakki — dest channel ho
+                            # aur topic_id None ho tab bhi copy skip nahi
+                            # hogi. Pehle user ka log folder lo (cache:
+                            # sirf ek retry), na mile to General me bhejo.
+                            _log_ids142 = [x for x in _sent_ids142
+                                           if isinstance(x, int) and x > 0]
+                            if LOG_GROUP_ID and _log_ids142:
+                                try:
+                                    if not topic_id and not _log_topic_retry_done:
+                                        _log_topic_retry_done = True
+                                        topic_id = await get_or_create_topic(
+                                            userbot, owner_id)
+                                    _log_kw142 = ({"message_thread_id": topic_id}
+                                                  if topic_id else {})
+                                    try:
+                                        await client.forward_messages(
+                                            LOG_GROUP_ID, dest_chat, _log_ids142,
+                                            drop_author=True, **_log_kw142)
+                                    except Exception:
+                                        if not _log_kw142:
+                                            raise
+                                        # Folder me fail -> General fallback
+                                        await client.forward_messages(
+                                            LOG_GROUP_ID, dest_chat, _log_ids142,
+                                            drop_author=True)
+                                except Exception as _e169:
+                                    print(f"[PUBLIC] v169 log copy fail: {_e169}", flush=True)
                             for _src142, _dst142 in zip(_fwd_ids, _sent_ids142):
                                 if _src142 in _pinned_ids and isinstance(_dst142, int):
                                     if await _pin_delivered(fetch_client, client, dest_chat, _dst142):
                                         _pinned_n += 1
-                            if topic_id and LOG_GROUP_ID and _sent_ids142:
-                                await client.forward_messages(
-                                    LOG_GROUP_ID, dest_chat, _sent_ids142,
-                                    drop_author=True,
-                                    message_thread_id=topic_id)
                         except Exception as _e142b:
                             print(f"[PUBLIC] v144 pin/log copy fail: {_e142b}", flush=True)
                         _batch_save_progress(owner_id, src_chat, start_id,
@@ -7303,14 +7334,24 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                 print(f"[CLONE] log folder nahi mila: {e}", flush=True)
 
         async def _clone_log_copy(sent_id):
-            if not (LOG_GROUP_ID and _log_topic
+            # v169: log folder na mile to bhi copy General me jayegi,
+            # skip nahi hogi.
+            if not (LOG_GROUP_ID
                     and isinstance(sent_id, int) and sent_id > 0):
                 return
+            _log_kw = ({"message_thread_id": _log_topic}
+                       if _log_topic else {})
             try:
                 await client.copy_message(
-                    LOG_GROUP_ID, dest_id, sent_id,
-                    message_thread_id=_log_topic)
+                    LOG_GROUP_ID, dest_id, sent_id, **_log_kw)
             except Exception as e:
+                if _log_kw:
+                    try:
+                        await client.copy_message(
+                            LOG_GROUP_ID, dest_id, sent_id)
+                        return
+                    except Exception as e2:
+                        e = e2
                 print(f"[CLONE] log-group copy fail: {e}", flush=True)
         # STEP 3: same folders naye group me (General = 1, pehle se hota hai)
         # v149: channel dest par topic nahi banta — dest_tid None matlab
@@ -7378,31 +7419,35 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
             raw rasta jo files bhejne me kaam karta hai
             (InputReplyToMessage), phir reply, phir plain send —
             card pakka banega, aur har fail log me dikhega."""
+            # v169: channel dest par topic/header reply nahi — plain
+            # card seedha channel me banega. Folder (group topic) par
+            # purana raw reply wala rasta hi chalega.
+            if _tid and not dest_channel:
+                try:
+                    from pyrogram import raw as _rawc
+                    import random as _randc
+                    _res = await userbot.invoke(_rawc.functions.messages.SendMessage(
+                        peer=dest_peer, message=_label,
+                        entities=[_rawc.types.MessageEntityBold(
+                            offset=0,
+                            length=len(_label.encode("utf-16-le")) // 2)],
+                        random_id=_randc.randint(1, 2**63 - 1),
+                        reply_to=_rawc.types.InputReplyToMessage(
+                            reply_to_msg_id=int(_tid), top_msg_id=int(_tid))))
+                    _mid = _updates_msg_id(_res)
+                    if _mid:
+                        _cm = await userbot.get_messages(dest_id, _mid)
+                        if _cm and not getattr(_cm, "empty", False):
+                            return _cm
+                except Exception as e:
+                    print(f"[CLONE] dest card raw fail (tid={_tid}): {e}", flush=True)
+                try:
+                    return await userbot.send_message(
+                        dest_id, f"**{_label}**", reply_to_message_id=_tid)
+                except Exception as e:
+                    print(f"[CLONE] dest card reply fail (tid={_tid}): {e}", flush=True)
             try:
-                from pyrogram import raw as _rawc
-                import random as _randc
-                _res = await userbot.invoke(_rawc.functions.messages.SendMessage(
-                    peer=dest_peer, message=_label,
-                    entities=[_rawc.types.MessageEntityBold(
-                        offset=0,
-                        length=len(_label.encode("utf-16-le")) // 2)],
-                    random_id=_randc.randint(1, 2**63 - 1),
-                    reply_to=_rawc.types.InputReplyToMessage(
-                        reply_to_msg_id=int(_tid), top_msg_id=int(_tid))))
-                _mid = _updates_msg_id(_res)
-                if _mid:
-                    _cm = await userbot.get_messages(dest_id, _mid)
-                    if _cm and not getattr(_cm, "empty", False):
-                        return _cm
-            except Exception as e:
-                print(f"[CLONE] dest card raw fail (tid={_tid}): {e}", flush=True)
-            try:
-                return await userbot.send_message(
-                    dest_id, _label, reply_to_message_id=_tid)
-            except Exception as e:
-                print(f"[CLONE] dest card reply fail (tid={_tid}): {e}", flush=True)
-            try:
-                return await userbot.send_message(dest_id, _label)
+                return await userbot.send_message(dest_id, f"**{_label}**")
             except Exception as e:
                 print(f"[CLONE] dest card plain fail: {e}", flush=True)
             return None
@@ -7488,9 +7533,9 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                     # ke saath pakke se banao (pehle sirf reply-wala try
                     # tha; wo fail ho to card banta hi nahi tha, isiliye
                     # folder me status bar dikhta hi nahi tha).
-                    # v149: channel dest par progress card nahi — channel
-                    # saaf rahega, sirf header (pinned) + files dikhengi.
-                    _dprog = None if dest_channel else await _make_dest_card(
+                    # v169: live uploading card folder YA channel dono
+                    # me dikhega (v149 wala channel-band hata diya).
+                    _dprog = await _make_dest_card(
                         dest_tid, f"⏳ File: {info.get('file_name') or m.id}")
                     # v138 DIRECT PEHLE: file_id se server-side send —
                     # na download, na upload, turant copy. Fail ho
@@ -10887,6 +10932,7 @@ async def main():
     print(f"👉 BOT LISTENING AS: @{me.username}", flush=True)
     print(f"👉 VERSION: {VERSION}", flush=True)
     print("👉 V168: LOGIN/PREMIUM REDEPLOY-PROOF — backup group se restore owner /login par bhi hoga (v167 bold + log copy same)", flush=True)
+    print("👉 V169: LOG GROUP COPY default ON (purane bot jaisa, user folder me lecture/file) + DESTINATION channel/folder dono me live uploading card", flush=True)
     print("👉 LOG GROUP COPY: " + ("ON — har file user ke naam wale folder me alag se bhi jayegi"
           if LOG_GROUP_ID else
           "OFF — env me LOG_GROUP_ID set karo, tabhi log folder me copy jayegi"), flush=True)
