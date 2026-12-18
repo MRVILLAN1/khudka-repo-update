@@ -590,7 +590,19 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # wale folder me alag se bhi jayegi, clone/folder copy me bhi
 # (pehle clone me log copy thi hi nahi). Slim 14 commands waisa
 # hi, hataye hue commands wapas NAHI aaye.
-VERSION = "v167"
+# v168 (2026-12-18 raat): user — redeploy ke baad login + premium
+# ud gaya, pehle nahi udta tha; dono ka data backup group me file
+# ke roop me save rehta tha. Root cause: restore sirf SESSION_STRING
+# wale owner userbot se hota tha, wo session 2026-12-17 ko mar gaya,
+# isliye backup files group me padi rahi par restore kabhi hua nahi.
+# Fix: (1) owner /login kare to uske apne account se backup group
+# se restore (local real data overwrite kabhi nahi; fresh container
+# me pehle login wala data merge se bachta hai); (2) restore pending
+# ho to khaali local file backup ko overwrite nahi karegi;
+# (3) login/premium change par backup upload ka wait hoga;
+# (4) backup file search se milegi (busy group me history 100 se
+# bahar ja sakti thi). Baaki sab v167 jaisa.
+VERSION = "v168"
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
 # nahi aana chahiye, jaise v51 se pehle tha. v90 ne pehli file ka prefetch
 # download silent kiya tha, par prefetch fail hone par upload_one ka
@@ -702,47 +714,302 @@ except ValueError:
     BACKUP_CHAT_ID = None
 _BACKUP_KNOWN = ("sessions.json", "allowed_users.json", "subscriptions.json",
                   "user_settings.json", "user_topics.json", "channels.json", "free_used.json",
-                  "auto_dest.json", "copied_ids.json")
+                  "auto_dest.json", "copied_ids.json", "batch_resume.json",
+                  "paused_users.json")
 _BACKUP_MSG_IDS = {}  # filename -> aakhri backup message id (delete-and-replace)
+# v168: redeploy ke baad fresh container me local files khaali/missing
+# hoti hain. Jab tak backup group se restore try nahi ho jata, un files
+# ki backup upload BLOCK rahegi — warna khaali file purani achhi backup
+# file ko overwrite karke login/premium hamesha ke liye mita degi.
+_BACKUP_BLOCKED = set()
+_RESTORE_PENDING = [False]
+_BACKUP_LOCK = [None]
 
 
 def _backup_caption(fname):
     return f"backup:{fname}"
 
 
-async def _backup_upload(fname, path):
-    """Local save ke baad backup channel me copy bhejo (best-effort)."""
+def _backup_stores():
+    """Backup hone wali saari JSON stores: filename -> local path."""
+    return {
+        "sessions.json": SESSIONS_FILE,
+        "allowed_users.json": ALLOWED_FILE,
+        "subscriptions.json": SUBS_FILE,
+        "user_settings.json": SETTINGS_FILE,
+        "user_topics.json": TOPICS_FILE,
+        "channels.json": CHANNELS_FILE,
+        "free_used.json": FREE_FILE,
+        "batch_resume.json": BATCH_RESUME_FILE,
+        "auto_dest.json": AUTO_DEST_FILE,
+        "copied_ids.json": COPIED_FILE,
+        "paused_users.json": os.path.join(DATA_DIR, "paused_users.json"),
+    }
+
+
+def _local_data_state(path):
+    """Local store ki haalat: (state, count).
+    state = missing / empty / corrupt / real. Sessions encrypted ho to
+    decrypt karke andar ke entries gine jate hain — khaali encrypted
+    file bhi 'empty' hai, taaki restore use rok na sake."""
+    if not os.path.exists(path):
+        return "missing", 0
+    try:
+        if os.path.getsize(path) == 0:
+            return "empty", 0
+        with open(path, encoding="utf-8") as _f:
+            data = json.load(_f)
+        data = _decode_stored(path, data)  # sessions: _enc_v1 kholo
+    except Exception:
+        return "corrupt", 0
+    if isinstance(data, (dict, list)):
+        return ("real", len(data)) if len(data) else ("empty", 0)
+    return "corrupt", 0
+
+
+def _read_store_data(path):
+    """Store file padho (sessions decrypt karke). Fail = exception."""
+    with open(path, encoding="utf-8") as _f:
+        return _decode_stored(path, json.load(_f))
+
+
+def _merge_backup_data(local, backup):
+    """Backup ko local me milao — local ki har entry waisi hi rahegi
+    (nayi jeetegi), backup sirf missing entries bharega. Isse fresh
+    container me pehle login karne wale ka data bhi bachta hai aur
+    purane users ka login/premium bhi wapas aata hai."""
+    if isinstance(local, dict) and isinstance(backup, dict):
+        merged = dict(backup)
+        merged.update(local)
+        return merged
+    if isinstance(local, list) and isinstance(backup, list):
+        out = list(local)
+        for _x in backup:
+            if _x not in out:
+                out.append(_x)
+        return out
+    return local
+
+
+def _backup_guard_init():
+    """Startup par (handlers chalne se pehle): jo store local
+    missing/empty/corrupt hai, uski backup upload tab tak block karo
+    jab tak restore try na ho jaye. Purani backup file safe rahegi."""
+    _BACKUP_BLOCKED.clear()
+    _RESTORE_PENDING[0] = False
     if not BACKUP_CHAT_ID:
         return
+    for fname, path in _backup_stores().items():
+        state, _n = _local_data_state(path)
+        if state != "real":
+            _BACKUP_BLOCKED.add(fname)
+    if _BACKUP_BLOCKED:
+        _RESTORE_PENDING[0] = True
+        print("👉 BACKUP RESTORE PENDING: local data khaali hai, backup "
+              "group se wapas lana hai (owner /login kare to restore hoga; "
+              "tab tak khaali file backup ko overwrite nahi karegi)",
+              flush=True)
+
+
+async def _backup_upload(fname, path):
+    """Local save ke baad backup group me copy bhejo. True = ho gaya."""
+    if not BACKUP_CHAT_ID:
+        return False
+    if fname in _BACKUP_BLOCKED:
+        print(f"backup upload {fname} SKIP: restore pending hai, purani "
+              "backup file ko khaali/nayi file se overwrite nahi karenge",
+              flush=True)
+        return False
+    if _BACKUP_LOCK[0] is None:
+        _BACKUP_LOCK[0] = asyncio.Lock()
+    async with _BACKUP_LOCK[0]:  # ek-ek karke, delete-and-replace safe
+        try:
+            if not os.path.exists(path):
+                return False
+            msg = await app.send_document(BACKUP_CHAT_ID, path,
+                                          caption=_backup_caption(fname))
+            old = _BACKUP_MSG_IDS.get(fname)
+            _BACKUP_MSG_IDS[fname] = msg.id
+            if old and old != msg.id:
+                try:
+                    await app.delete_messages(BACKUP_CHAT_ID, old)
+                except Exception:
+                    pass
+            return True
+        except Exception as e:
+            print(f"backup upload {fname} failed: {e}", flush=True)
+            return False
+
+
+async def _save_and_backup(path, data):
+    """Critical save (login/premium change): pehle local save, phir
+    backup upload ka WAIT karo — redeploy turant aa jaye to bhi data
+    backup group me pahunch chuka hoga. True = backup bhi ho gaya."""
+    _save_json(path, data, backup=False)
+    fname = os.path.basename(path)
+    if not BACKUP_CHAT_ID or fname not in _BACKUP_KNOWN:
+        return False
     try:
-        if not os.path.exists(path):
-            return
-        msg = await app.send_document(BACKUP_CHAT_ID, path,
-                                      caption=_backup_caption(fname))
-        old = _BACKUP_MSG_IDS.get(fname)
-        _BACKUP_MSG_IDS[fname] = msg.id
-        if old and old != msg.id:
+        return await asyncio.wait_for(_backup_upload(fname, path), timeout=60)
+    except Exception as e:
+        print(f"backup upload {fname} wait fail: {e}", flush=True)
+        return False
+
+
+async def _find_backup_messages(client, wanted):
+    """Backup group me har wanted file ki SABSE NAYI backup copy dhoondo.
+    Pehle server-side search (busy group me bhi milegi, jahan log-group
+    copies ke beech backup files history ke 100 messages se bahar ja
+    sakti hain), phir history scan (1000 tak) fallback."""
+    found = {}
+    caps = {_backup_caption(f): f for f in wanted}
+    try:
+        async for m in client.search_messages(BACKUP_CHAT_ID,
+                                              query="backup:", limit=200):
+            fname = caps.get((m.caption or "").strip())
+            if fname and m.document and fname not in found:
+                found[fname] = m  # search newest-first: pehla = latest
+            if len(found) == len(wanted):
+                return found
+    except Exception as e:
+        print(f"backup search fail ({e}) — history scan try kar raha hun",
+              flush=True)
+    try:
+        async for m in client.get_chat_history(BACKUP_CHAT_ID, limit=1000):
+            fname = caps.get((m.caption or "").strip())
+            if fname and m.document and fname not in found:
+                found[fname] = m
+            if len(found) == len(wanted):
+                break
+    except Exception as e:
+        print(f"backup history scan fail: {e}", flush=True)
+    return found
+
+
+async def _backup_restore_with(client, source_label):
+    """Diye gaye userbot client se backup group se data wapas lao.
+    Local real data kabhi overwrite nahi hota: missing/empty/corrupt
+    par backup file lagti hai; restore-pending haalat me local real
+    ho (fresh container me koi pehle login kar gaya) to merge hota
+    hai — local entries jeet ti hain, backup missing bharta hai.
+    Returns {fname: (status, count)} — status: restored/merged/
+    skipped-local/none-found/failed. IDs/values kabhi log nahi hote."""
+    results = {}
+    if not BACKUP_CHAT_ID or client is None:
+        return results
+    stores = _backup_stores()
+    wanted = {}
+    for fname, path in stores.items():
+        state, count = _local_data_state(path)
+        if state == "real" and not _RESTORE_PENDING[0]:
+            results[fname] = ("skipped-local", count)
+            print(f"backup restore: {fname} SKIP (local data hai, "
+                  f"{count} entries)", flush=True)
+        else:
+            wanted[fname] = (path, state, count)
+    if not wanted:
+        _RESTORE_PENDING[0] = False
+        _BACKUP_BLOCKED.clear()
+        return results
+    found = await _find_backup_messages(client, list(wanted))
+    for fname, (path, state, count) in wanted.items():
+        msg = found.get(fname)
+        if msg is None:
+            results[fname] = ("none-found", 0)
+            print(f"backup restore: {fname} backup group me nahi mili "
+                  f"(local: {state})", flush=True)
+            _BACKUP_BLOCKED.discard(fname)
+            continue
+        tmp_path = path + ".restore-tmp"
+        try:
+            folder = os.path.dirname(os.path.abspath(path))
+            os.makedirs(folder, exist_ok=True)
+            await client.download_media(msg, file_name=tmp_path)
+            backup_data = _read_store_data(tmp_path)
+            if not isinstance(backup_data, (dict, list)):
+                raise ValueError("backup file me sahi data nahi hai")
+            if state == "real":
+                # Fresh container me local pehle ban gaya tha — merge.
+                local_data = _read_store_data(path)
+                merged = _merge_backup_data(local_data, backup_data)
+                _save_json(path, merged, backup=False)
+                results[fname] = ("merged", len(merged))
+                print(f"backup restore: {fname} MERGED "
+                      f"({count} local + backup = {len(merged)} entries)",
+                      flush=True)
+            else:
+                if state == "corrupt":
+                    try:
+                        os.replace(path, path + ".corrupt-restore")
+                    except Exception:
+                        pass
+                os.replace(tmp_path, path)
+                try:
+                    os.chmod(path, 0o600)
+                except Exception:
+                    pass
+                results[fname] = ("restored", len(backup_data))
+                print(f"backup restore: {fname} RESTORED "
+                      f"({len(backup_data)} entries, local {state} tha)",
+                      flush=True)
+            _BACKUP_MSG_IDS[fname] = msg.id
+            _BACKUP_BLOCKED.discard(fname)
+        except Exception as e:
+            results[fname] = ("failed", 0)
+            print(f"backup restore {fname} failed: {e}", flush=True)
             try:
-                await app.delete_messages(BACKUP_CHAT_ID, old)
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
             except Exception:
                 pass
-    except Exception as e:
-        print(f"backup upload {fname} failed: {e}", flush=True)
+        finally:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except Exception:
+                pass
+    # In-memory caches taaza karo taaki restore turant lagu ho
+    # (baaki stores har baar disk se padhte hain — login/premium
+    # bina restart ke kaam karenge).
+    try:
+        if results.get("copied_ids.json", ("", 0))[0] in ("restored", "merged"):
+            _COPIED_CACHE[0] = None
+    except Exception:
+        pass
+    try:
+        if results.get("paused_users.json", ("", 0))[0] in ("restored", "merged"):
+            _PAUSED_LOADED[0] = False
+            PAUSED_USERS.clear()
+            _paused_load()
+    except Exception:
+        pass
+    if not any(s == "failed" for s, _c in results.values()):
+        _RESTORE_PENDING[0] = False
+    print(f"backup restore ({source_label}): "
+          + ", ".join(f"{f}={s}" for f, (s, _c) in sorted(results.items())),
+          flush=True)
+    return results
 
 
 async def _backup_restore_all():
-    """Startup par: jo JSON store local nahi hai, use backup channel se lao.
-    Bot MTProto se channel history NAHI padh sakta (messages.GetHistory par
-    BOT_METHOD_INVALID aata hai — v36 ke live logs me confirm hua), isliye
-    history scan OWNER ke userbot se hota hai. Upload bot se hi hota hai
-    (channel me post karna bot ke liye allowed hai)."""
+    """Startup restore. Bot MTProto se group history NAHI padh sakta
+    (BOT_METHOD_INVALID), isliye history scan userbot se hota hai:
+    SESSION_STRING wala owner userbot ho to usi se; na ho ya wo mar
+    gaya ho to owner ke /login par uske apne account se restore hoga
+    (v168 — pehle yahin ruk jata tha aur login/premium ud jata tha)."""
     if not BACKUP_CHAT_ID:
         return
-    global _OWNER_UB_STARTED
-    if user is None:
-        print("backup restore SKIP: SESSION_STRING wala owner userbot nahi "
-              "mila — bot akele history nahi padh sakta.", flush=True)
+    if not _RESTORE_PENDING[0]:
+        print("👉 BACKUP: local data sab hai, restore ki zaroorat nahi",
+              flush=True)
         return
+    if user is None:
+        print("👉 BACKUP RESTORE PENDING: SESSION_STRING wala owner "
+              "userbot nahi hai — owner /login karega to uske account "
+              "se backup group se data wapas aayega", flush=True)
+        await _backup_prompt_owner()
+        return
+    global _OWNER_UB_STARTED
     # Deploy overlap me purana instance kuch der zinda rehta hai — usi
     # beech userbot start karo to 406 AUTH_KEY_DUPLICATED aata hai.
     # Isliye 406 par ruko aur dobara try karo (purana instance marne do).
@@ -762,58 +1029,54 @@ async def _backup_restore_all():
                       " — 20s ruk ke dobara try...", flush=True)
                 await asyncio.sleep(20)
                 continue
-            print(f"backup restore: userbot start fail: {e}", flush=True)
+            print(f"backup restore: SESSION_STRING userbot start fail ({e}) "
+                  "— owner /login karega to uske account se restore hoga",
+                  flush=True)
+            await _backup_prompt_owner()
             return
-    stores = {
-        "sessions.json": SESSIONS_FILE,
-        "allowed_users.json": ALLOWED_FILE,
-        "subscriptions.json": SUBS_FILE,
-        "user_settings.json": SETTINGS_FILE,
-        "user_topics.json": TOPICS_FILE,
-        "channels.json": CHANNELS_FILE,
-        "free_used.json": FREE_FILE,
-        "batch_resume.json": BATCH_RESUME_FILE,
-        # v111 FIX: auto_dest.json yahan MISSING tha — backup to hota tha
-        # (_BACKUP_KNOWN me hai), par restore kabhi hota hi nahi tha,
-        # isliye restart par mapping gayab ho jati thi aur naya group /
-        # channel ban jata tha. Ab restore hoga — purana dest reuse hoga.
-        "auto_dest.json": AUTO_DEST_FILE,
-        "copied_ids.json": COPIED_FILE,
-    }
-    for fname, path in stores.items():
-        try:
-            if os.path.exists(path):
-                # v143: local file hai par corrupt hai to backup se
-                # wapas lao (sessions encrypted hoti hai, use mat chhedo).
-                if fname == "sessions.json":
-                    continue
-                try:
-                    with open(path, encoding="utf-8") as _lf:
-                        json.load(_lf)
-                    continue  # sahi hai, restore ki zaroorat nahi
-                except Exception:
-                    print(f"backup restore: {fname} local corrupt hai, backup se la raha hun", flush=True)
-                    try:
-                        os.replace(path, path + ".corrupt-restore")
-                    except Exception:
-                        pass
-            cap = _backup_caption(fname)
-            latest = None
-            async for m in user.get_chat_history(BACKUP_CHAT_ID, limit=100):
-                if m.document and (m.caption or "") == cap:
-                    latest = m  # history newest-first: pehla match = latest
-                    break
-            if latest is None:
-                continue
-            await user.download_media(latest, file_name=path)
-            try:
-                os.chmod(path, 0o600)  # v139: data file sirf owner padhe
-            except Exception:
-                pass
-            _BACKUP_MSG_IDS[fname] = latest.id
-            print(f"backup restore: {fname} OK", flush=True)
-        except Exception as e:
-            print(f"backup restore {fname} failed: {e}", flush=True)
+    await _backup_restore_with(user, "startup")
+
+
+async def _backup_prompt_owner():
+    """Restore pending ho to owner ko DM karo ki /login kare."""
+    if not OWNER_ID or not _RESTORE_PENDING[0]:
+        return
+    try:
+        await app.send_message(
+            OWNER_ID,
+            "⚠️ **Redeploy ke baad purana data wapas lana hai**\n\n"
+            "Login aur premium ka data backup group me file ke roop me "
+            "safe hai. Use wapas lane ke liye bas `/login` kar do — "
+            "tumhare account se backup group padh kar sab restore ho "
+            "jayega, bina restart ke.")
+    except Exception as e:
+        print(f"backup prompt DM fail: {e}", flush=True)
+
+
+async def _backup_restore_on_owner_login(owner_client):
+    """Owner /login kare to uske account se restore karo aur summary
+    (sirf counts) wapas do. Restore pending na ho to kuch nahi."""
+    if not BACKUP_CHAT_ID or not _RESTORE_PENDING[0]:
+        return None
+    try:
+        results = await asyncio.wait_for(
+            _backup_restore_with(owner_client, "owner-login"), timeout=180)
+    except Exception as e:
+        print(f"backup restore owner-login fail: {e}", flush=True)
+        return None
+    lines = []
+    labels = {"sessions.json": "🔑 Login sessions",
+              "subscriptions.json": "💎 Premium users",
+              "allowed_users.json": "✅ Allowed users"}
+    for fname, (status, count) in sorted(results.items()):
+        if status in ("restored", "merged"):
+            label = labels.get(fname, f"📄 {fname}")
+            lines.append(f"{label}: **{count}** wapas aa gaye")
+    if not lines:
+        return None
+    return ("♻️ **Backup group se data restore ho gaya**\n"
+            + "\n".join(lines)
+            + "\n\nAb login/premium bina restart ke kaam karega.")
 
 BOT_USERNAME = None  # v86: transfer fast path ke liye bot ka username (main() me set hota hai)
 
@@ -1178,7 +1441,7 @@ def _load_json(path, default):
     return default
 
 
-def _save_json(path, data):
+def _save_json(path, data, backup=True):
     try:
         payload = data
         if _is_sessions_path(path):
@@ -1210,7 +1473,7 @@ def _save_json(path, data):
         return
     # Backup channel set hai to copy wahan bhi bhejo (best-effort, non-blocking)
     fname = os.path.basename(path)
-    if BACKUP_CHAT_ID and fname in _BACKUP_KNOWN:
+    if backup and BACKUP_CHAT_ID and fname in _BACKUP_KNOWN:
         try:
             loop = asyncio.get_event_loop()
             if loop.is_running():
@@ -1425,7 +1688,7 @@ async def _logout_user(uid):
     sessions = _load_json(SESSIONS_FILE, {})
     if str(uid) in sessions:
         del sessions[str(uid)]
-        _save_json(SESSIONS_FILE, sessions)
+        await _save_and_backup(SESSIONS_FILE, sessions)  # v168: pakka backup
 
 
 async def get_userbot(uid):
@@ -8163,11 +8426,11 @@ async def unallow_handler(client, message):
     target = int(parts[1])
     allowed = _load_allowed()
     allowed.discard(target)
-    _save_allowed(allowed)
+    await _save_and_backup(ALLOWED_FILE, sorted(allowed))  # v168
     subs = _load_subs()
     if str(target) in subs:
         del subs[str(target)]
-        _save_subs(subs)
+        await _save_and_backup(SUBS_FILE, subs)  # v168: premium change pakka backup
     ev = ACTIVE_BATCHES.get(target)
     if ev is not None:
         ev.set()
@@ -8225,10 +8488,10 @@ async def free_handler(client, message):
         await message.reply_text("✅ Tumhare paas pehle se access hai, /free ki zaroorat nahi hai.")
         return
     data[str(uid)] = {"remaining": FREE_LIMIT, "used": True}
-    _free_save(data)
+    await _save_and_backup(FREE_FILE, data)  # v168
     allowed = _load_allowed()
     allowed.add(uid)
-    _save_allowed(allowed)
+    await _save_and_backup(ALLOWED_FILE, sorted(allowed))  # v168
     await message.reply_text(
         "🎉 **FREE trial mil gaya!**\n\n"
         f"• Sirf **{FREE_LIMIT} messages** nikal sakte ho (total, sab batches mila ke)\n"
@@ -8625,6 +8888,13 @@ async def _finish_login(client, message, st):
         await message.reply_text(f"❌ Session banane me error: `{e}`")
         await _cleanup_login(uid)
         return
+    # v168: owner login kare aur restore pending ho to pehle uske
+    # account se backup group se purana data (sabke login/premium)
+    # wapas lao — session save karne se PEHLE, taaki fresh container
+    # ki khaali file purane data ko roke/mitaye nahi.
+    _restore_summary = None
+    if _is_owner(uid):
+        _restore_summary = await _backup_restore_on_owner_login(tmp)
     # Purana session ho to hatao, naya save karo, aur isi connected
     # client ko is user ka persistent userbot banao (disconnect nahi!)
     old = USER_CLIENTS.get(uid)
@@ -8635,7 +8905,7 @@ async def _finish_login(client, message, st):
             pass
     sessions = _load_json(SESSIONS_FILE, {})
     sessions[str(uid)] = sess
-    _save_json(SESSIONS_FILE, sessions)
+    await _save_and_backup(SESSIONS_FILE, sessions)  # v168: login pakka backup
     USER_CLIENTS[uid] = tmp
     LOGIN_STATES.pop(uid, None)
 
@@ -8653,6 +8923,12 @@ async def _finish_login(client, message, st):
         "**🚪 Logout:** `/logout`",
         parse_mode=enums.ParseMode.MARKDOWN,
     )
+    if _restore_summary:
+        try:
+            await message.reply_text(_restore_summary,
+                                     parse_mode=enums.ParseMode.MARKDOWN)
+        except Exception:
+            pass
     try:
         await message.delete()
     except Exception:
@@ -10577,6 +10853,7 @@ async def main():
               "par sessions/subscriptions ud jayenge.", flush=True)
     await start_web_server()
 
+    _backup_guard_init()  # v168: khaali local file backup na mitaye
     print("🚀 Starting Bot Client...", flush=True)
     await app.start()
     _install_fast_upload(app)
@@ -10609,7 +10886,7 @@ async def main():
     print("========================================", flush=True)
     print(f"👉 BOT LISTENING AS: @{me.username}", flush=True)
     print(f"👉 VERSION: {VERSION}", flush=True)
-    print("👉 V167: SARA TEXT BOLD + LOG GROUP COPY (premium look; har file log folder me bhi)", flush=True)
+    print("👉 V168: LOGIN/PREMIUM REDEPLOY-PROOF — backup group se restore owner /login par bhi hoga (v167 bold + log copy same)", flush=True)
     print("👉 LOG GROUP COPY: " + ("ON — har file user ke naam wale folder me alag se bhi jayegi"
           if LOG_GROUP_ID else
           "OFF — env me LOG_GROUP_ID set karo, tabhi log folder me copy jayegi"), flush=True)
@@ -10692,7 +10969,7 @@ async def main():
         print("👉 BACKUP: ON (redeploy-proof backup chalega)", flush=True)  # v167: ID log me nahi
         await _backup_restore_all()
     else:
-        print("👉 BACKUP_CHAT_ID: not set (bina volume ke redeploy par data udega)", flush=True)
+        print("👉 BACKUP: OFF — BACKUP_CHAT_ID set nahi hai (bina volume ke redeploy par login/premium udega)", flush=True)
 
     # v54: har deploy par sab users ko update message (background me,
     # taaki bot ke start hone me der na lage; chal raha batch nahi rukta)
