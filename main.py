@@ -602,7 +602,7 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # (3) login/premium change par backup upload ka wait hoga;
 # (4) backup file search se milegi (busy group me history 100 se
 # bahar ja sakti thi). Baaki sab v167 jaisa.
-VERSION = "v169"
+VERSION = "v170"
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
 # nahi aana chahiye, jaise v51 se pehle tha. v90 ne pehli file ka prefetch
 # download silent kiya tha, par prefetch fail hone par upload_one ka
@@ -8457,6 +8457,32 @@ async def cancel_handler(client, message):
 
 
 # --- OWNER ADMIN COMMANDS ---
+
+
+@app.on_message(filters.command("premium") & filters.private)
+async def premium_handler(client, message):
+    """v170: owner kisi ko premium de — /premium <user_id> <din>"""
+    uid = message.chat.id
+    if not _is_owner(uid):
+        await message.reply_text("⛔ Owner only.")
+        return
+    parts = message.text.split()
+    if len(parts) != 3 or not parts[1].isdigit() or not parts[2].isdigit():
+        await message.reply_text("Usage: `/premium <user_id> <din>`\nJaise: `/premium 123456789 30`")
+        return
+    target = int(parts[1])
+    days = int(parts[2])
+    subs = _load_subs()
+    now = time.time()
+    old_expiry = subs.get(str(target), {}).get("expiry", 0)
+    base = old_expiry if old_expiry > now else now
+    subs[str(target)] = {"expiry": base + days * 86400}
+    await _save_and_backup(SUBS_FILE, subs)
+    allowed = _load_allowed()
+    allowed.add(target)
+    await _save_and_backup(ALLOWED_FILE, sorted(allowed))
+    await message.reply_text(f"👑 `{target}` ko {days} din ka premium mil gaya.")
+
 
 @app.on_message(filters.command("unallow") & filters.private)
 async def unallow_handler(client, message):
