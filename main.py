@@ -602,7 +602,8 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # (3) login/premium change par backup upload ka wait hoga;
 # (4) backup file search se milegi (busy group me history 100 se
 # bahar ja sakti thi). Baaki sab v167 jaisa.
-VERSION = "v172"  # v172: audit bug fixes
+VERSION = "v176"  # v176: khali ID turant skip, timepass band
+ORDER_RETRY_ATTEMPTS = 3  # v174: fail file wahi ruk kar kul itni baar try hogi
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
 # nahi aana chahiye, jaise v51 se pehle tha. v90 ne pehli file ka prefetch
 # download silent kiya tha, par prefetch fail hone par upload_one ka
@@ -717,6 +718,7 @@ UPDATES_CHANNEL = os.environ.get("UPDATES_CHANNEL", "").strip()
 START_IMAGE = os.environ.get("START_IMAGE", "").strip()
 TOPICS_FILE = os.environ.get("TOPICS_FILE", os.path.join(DATA_DIR, "user_topics.json"))
 BATCH_RESUME_FILE = os.path.join(DATA_DIR, "batch_resume.json")
+CLONE_RESUME_FILE = os.path.join(DATA_DIR, "clone_resume.json")  # v173: clone auto-resume
 CHANNELS_FILE = os.path.join(DATA_DIR, "channels.json")
 # v103 AUTO-DEST: ek user ID -> do slot: channel + group (ek-ek hi banega).
 AUTO_DEST_FILE = os.path.join(DATA_DIR, "auto_dest.json")
@@ -765,7 +767,7 @@ except ValueError:
     BACKUP_CHAT_ID = None
 _BACKUP_KNOWN = ("sessions.json", "allowed_users.json", "subscriptions.json",
                   "user_settings.json", "user_topics.json", "channels.json", "free_used.json",
-                  "auto_dest.json", "copied_ids.json", "batch_resume.json",
+                  "auto_dest.json", "copied_ids.json", "batch_resume.json", "clone_resume.json",  # v173
                   "paused_users.json")
 _BACKUP_MSG_IDS = {}  # filename -> aakhri backup message id (delete-and-replace)
 # v168: redeploy ke baad fresh container me local files khaali/missing
@@ -794,6 +796,7 @@ def _backup_stores():
         "channels.json": CHANNELS_FILE,
         "free_used.json": FREE_FILE,
         "batch_resume.json": BATCH_RESUME_FILE,
+        "clone_resume.json": CLONE_RESUME_FILE,  # v173
         "auto_dest.json": AUTO_DEST_FILE,
         "copied_ids.json": COPIED_FILE,
         "paused_users.json": os.path.join(DATA_DIR, "paused_users.json"),
@@ -1356,6 +1359,8 @@ BATCH_TASKS = {}  # v146: user_id -> chal raha batch task (/cancel turant rokne 
 PAUSED_USERS = set()  # v142: /pause wale users (batch/clone rukega)
 _PAUSED_LOADED = [False]
 _ADAPTIVE_GAPS = {}  # v143: uid -> extra gap (per-user, sabka alag)
+FAILED_RETRY = {}  # v173: uid -> {kind, src_chat, failed_ids, dest...} retry button ke liye
+LIVE_STATS = {}  # v173: uid -> chal rahe kaam ke BatchStats (Status button ke liye)
 
 
 def _paused_file():
@@ -1407,10 +1412,12 @@ def _gap_ok(uid):
         _ADAPTIVE_GAPS[uid] = max(0.0, _gap_extra(uid) * 0.9 - 0.05)
 
 
-async def _flood_sleep(seconds, cancel_event=None, cap=300):
+async def _flood_sleep(seconds, cancel_event=None, cap=300, stats=None):
     """v172: FloodWait wait cap ke saath. Cap se bada wait ho to False
     (caller file fail/skip gin kar aage badhega, batch ghanton nahi atkega).
-    Cancel event set ho to beech me ruk jayega."""
+    Cancel event set ho to beech me ruk jayega.
+    v173: stats diya ho to card par FloodWait countdown live dikhega,
+    bot atka hua nahi lagega."""
     try:
         seconds = int(seconds)
     except Exception:
@@ -1422,16 +1429,29 @@ async def _flood_sleep(seconds, cancel_event=None, cap=300):
     while _left > 0:
         if cancel_event is not None and cancel_event.is_set():
             return False
+        if stats is not None:  # v173: countdown card par
+            _set_activity(stats, f"⏳ FloodWait — {_left}s me dobara try")
         _step = min(1.0, _left)
         await asyncio.sleep(_step)
         _left -= _step
     return True
 
 
-async def _send_failed_list(client, uid, failed_ids, src_chat):
-    """v142: fail hue IDs ki list file user ko bhejo."""
+async def _send_failed_list(client, uid, failed_ids, src_chat, retry_ctx=None):
+    """v142: fail hue IDs ki list file user ko bhejo.
+    v173: retry_ctx diya ho to saath me 🔁 Failed Retry button bhi
+    jayega — ek dabane par sirf fail hui files dobara try hongi
+    (dedup se jo copy ho chuki hain wo dobara nahi jayengi)."""
     if not failed_ids:
         return
+    failed_ids = sorted({int(x) for x in failed_ids})  # v174: report bhi numberwise
+    _kb173 = None
+    if retry_ctx:
+        FAILED_RETRY[uid] = dict(retry_ctx, failed_ids=list(failed_ids),
+                                 src_chat=src_chat)
+        _kb173 = InlineKeyboardMarkup([[
+            InlineKeyboardButton("🔁 Failed Retry Karo",
+                                 callback_data="ctrl_failed_retry")]])
     try:
         import io as _io
         _txt = ("VILLAN BOT — Failed IDs\n"
@@ -1443,7 +1463,8 @@ async def _send_failed_list(client, uid, failed_ids, src_chat):
         await client.send_document(
             uid, _bio,
             caption=f"❌ {len(failed_ids)} file fail hui — IDs is list me hain. "
-                    "Sirf inhi ko dobara chalana ho to ye list kaam aayegi.")
+                    "Sirf inhi ko dobara chalana ho to neeche wala button dabao.",
+            reply_markup=_kb173)  # v173
     except Exception as e:
         print(f"[FAILED-LIST] bhejna fail: {e}", flush=True)
 LOGIN_STATES = {}  # user_id -> {"step", "phone", "phone_code_hash", "tmp"}
@@ -2001,17 +2022,21 @@ def time_formatter(milliseconds: int) -> str:
     return ", ".join(parts) if parts else "0s"
 
 
-def get_progress_bar(percentage):
-    completed = int(percentage // 10)
-    remaining = 10 - completed
-    return "▰" * completed + "▱" * remaining
+def get_progress_bar(percentage):  # v175: Royal Gold bar
+    completed = max(0, min(10, int(percentage // 10)))
+    return "🟨" * completed + "⬛" * (10 - completed)
 
 
-async def safe_edit(msg, text):
+async def safe_edit(msg, text, reply_markup=None):
     """Parallel tasks me edit conflict/FloodWait aaye to silently skip.
-    Returns True agar edit lag gaya, warna False."""
+    Returns True agar edit lag gaya, warna False.
+    v173: reply_markup diya ho to card ke button edit ke baad bhi rahenge."""
     try:
-        await msg.edit_text(text, parse_mode=enums.ParseMode.MARKDOWN)
+        if reply_markup is not None:
+            await msg.edit_text(text, parse_mode=enums.ParseMode.MARKDOWN,
+                                reply_markup=reply_markup)
+        else:
+            await msg.edit_text(text, parse_mode=enums.ParseMode.MARKDOWN)
         return True
     except FloodWait:
         return False
@@ -2033,17 +2058,40 @@ async def finish_status(status_msg, text):
 
 # --- BATCH STATS (poore batch ka live hisaab) ---
 class BatchStats:
-    def __init__(self, total):
+    def __init__(self, total, uid=None):
         self.total = total
+        self.uid = uid  # v173: control button / status ke liye
         self.done = 0
         self.ok = 0
         self.fail = 0
+        self.skipped = 0  # v173: completion report ke liye
         self.failed_ids = []  # v142
         self.start = time.time()
         self.lock = asyncio.Lock()
         self._last_status_update = 0
         self.activity = "⏳ Shuru ho raha hai..."  # v153 live activity
         self.activity_time = time.time()
+        # v173: abhi chal rahi file ka live hisaab (pinned card ke liye)
+        self.cur_op = ""        # "📥 Download" / "📤 Upload"
+        self.cur_done = 0       # is file ke kitne bytes ho gaye
+        self.cur_total = 0      # is file ke total bytes
+        self.cur_speed = 0      # bytes/sec (per second speed)
+        # v174: Downloading aur Uploading ke ALAG live bar. Prefetch me
+        # agli file download aur current file upload ek saath ho sakta
+        # hai, isliye dono ka file/bytes/speed alag rakho.
+        self.dl_file = ""
+        self.dl_done = 0
+        self.dl_total = 0
+        self.dl_speed = 0
+        self.dl_updated = 0
+        self.ul_file = ""
+        self.ul_done = 0
+        self.ul_total = 0
+        self.ul_speed = 0
+        self.ul_updated = 0
+        self.folder = ""        # abhi chal raha folder (clone)
+        if uid is not None:
+            LIVE_STATS[uid] = self  # v173
 
 
 def _set_activity(stats, text):  # v160
@@ -2065,42 +2113,231 @@ async def _wait_activity(stats, seconds, text):  # v160: wait bhi dikhe
         left -= step
 
 
-async def _update_batch_status(status_msg, stats, force=False):
-    """Pinned batch status message ko live update karo (har 3 sec me max 1 baar)."""
+def _control_kb(uid, skip_folder=False):
+    """v173: chal rahe kaam ke card par dabane wale button —
+    Pause/Resume, Cancel, Status (command type karna nahi padega)."""
+    _paused_load()
+    _pr = ("▶️ Resume", "ctrl_unpause") if uid in PAUSED_USERS else ("⏸️ Pause", "ctrl_pause")
+    _rows = [[InlineKeyboardButton(_pr[0], callback_data=_pr[1]),
+              InlineKeyboardButton("🛑 Cancel", callback_data="ctrl_cancel")],
+             [InlineKeyboardButton("📊 Status", callback_data="ctrl_status"),
+              InlineKeyboardButton("🔁 Failed Retry", callback_data="ctrl_failed_retry")]]
+    if skip_folder:
+        _rows.append([InlineKeyboardButton("⏭️ Skip current folder",
+                                           callback_data="skipfolder")])
+    return InlineKeyboardMarkup(_rows)
+
+
+# v175: Royal Gold premium card style (user ne style 1 chuna) —
+# 👑 MR. VILLAIN 2.0 header, gold 🟨 downloading bar, hara 🟩
+# uploading bar, bold unicode font.
+_RG_BOLD = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+    "".join(chr(c) for c in range(0x1D5D4, 0x1D5EE))
+    + "".join(chr(c) for c in range(0x1D5EE, 0x1D608))
+    + "".join(chr(c) for c in range(0x1D7EC, 0x1D7F6)))
+_RG_DIV = "━" * 20
+
+
+def _rg(s):
+    """v175: Royal Gold bold unicode font (𝗠𝗥. 𝗩𝗜𝗟𝗟𝗔𝗜𝗡 jaisa)."""
+    return (str(s) if s is not None else "").translate(_RG_BOLD)
+
+
+def _rg_header():
+    """v175: har premium card ke upar wala Royal Gold header."""
+    return [
+        "╭──────────────────────╮",
+        f"│  👑 {_rg('MR. VILLAIN 2.0')}  │",
+        f"│  💎 {_rg('PREMIUM BOT')} 💎  │",
+        "╰──────────────────────╯",
+        f"   {_rg('SILENT MOVES. BIG DREAMS.')}",
+    ]
+
+
+def _rg_bar(pct, block="🟨"):
+    """v175: 10 block wala bar — bhara hua rang, baki ⬛."""
+    filled = max(0, min(10, int(pct * 10 / 100)))
+    return block * filled + "⬛" * (10 - filled)
+
+
+def _rg_name(name, limit=44):
+    """v175: file/folder naam card par safe (markdown na toote)."""
+    safe = str(name or "file").replace("`", "'").replace("\n", " ")
+    if len(safe) > limit:
+        safe = safe[:limit - 3] + "..."
+    return f"`{safe}`"
+
+
+def _msg_unique_key(m):
+    """v175: message ki pehchan — media ka file_unique_id, warna text.
+    Partial forward me drop_author ki wajah se forward_from_message_id
+    aksar nahi milta; is pehchan se pata chalega kaunsi file dest me
+    ja chuki hai, taaki ek-ek wale raste par duplicate na aaye."""
+    for _attr in ("document", "video", "audio", "voice", "video_note",
+                  "photo", "sticker", "animation"):
+        _obj = getattr(m, _attr, None)
+        _uid = getattr(_obj, "file_unique_id", None) if _obj else None
+        if _uid:
+            return ("media", _uid)
+    _txt = (getattr(m, "text", None) or "").strip()
+    if _txt:
+        return ("text", _txt)
+    return None
+
+
+def _forwarded_source_ids(sent_list, source_msgs):
+    """v175: bheje gaye messages se source IDs pehchano (partial
+    forward ke baad duplicate rokne ke liye)."""
+    _by_key = {}
+    for _m in source_msgs or []:
+        if _m is None:
+            continue
+        _k = _msg_unique_key(_m)
+        if _k:
+            _by_key.setdefault(_k, []).append(_m.id)
+    _found = set()
+    for _x in sent_list or []:
+        _sid = getattr(_x, "forward_from_message_id", None)
+        if isinstance(_sid, int):
+            _found.add(_sid)
+            continue
+        _k = _msg_unique_key(_x)
+        if _k and _by_key.get(_k):
+            _found.add(_by_key[_k].pop(0))
+    return _found
+
+
+def _status_card_text(stats, title="PRO TURBO TRANSFER"):
+    """v175: Royal Gold pinned status card — header, folder/file,
+    gold Downloading bar, hara Uploading bar, live speed/baki/ETA,
+    ok/fail/skip counts. Batch aur clone dono yahi use karte hain."""
+    now = time.time()
+    done, ok, fail, total = stats.done, stats.ok, stats.fail, stats.total
+    skipped = getattr(stats, "skipped", 0)
+    elapsed = max(now - stats.start, 1)
+    pct = (done * 100 / total) if total > 0 else 0
+    remaining = max(total - done, 0)
+    per_file = elapsed / max(done, 1)
+    eta_str = time_formatter(int(remaining * per_file) * 1000) if done > 0 else "—"
+    _act = getattr(stats, "activity", "") or ""
+    _cur_file = getattr(stats, "ul_file", "") or getattr(stats, "dl_file", "")
+    _lines = _rg_header() + [_RG_DIV]
+    if title:
+        _lines.append(f"⚡ {_rg(title)} ⚡")
+    if _act:
+        _lines.append(f"🔴 {_rg('LIVE:')} {_rg(_act)}")
+    if getattr(stats, "folder", ""):
+        _lines.append(f"📂 {_rg_name(stats.folder)}")
+    if _cur_file:
+        _lines.append(f"🎬 {_rg_name(_cur_file)}")
+
+    # v175: Downloading (gold) / Uploading (hara) ke alag bar —
+    # file naam, % bar, MB hua/total, speed, baki aur ETA.
+    def _transfer_lines(_label, _icon, _block, _fname, _done_b,
+                        _total_b, _speed_b):
+        if not _total_b:
+            return []
+        _done_b = max(0, min(_done_b or 0, _total_b))
+        _left_b = max(_total_b - _done_b, 0)
+        _pct_b = (_done_b * 100 / _total_b) if _total_b else 0
+        _eta_b = (time_formatter(int(_left_b / _speed_b) * 1000)
+                  if _speed_b > 0 and _left_b > 0 else
+                  ("0s" if _left_b == 0 else "—"))
+        _out = []
+        if _fname and _fname != _cur_file:
+            _out.append(f"🎬 {_rg_name(_fname)}")
+        _out += [
+            f"{_icon} {_rg(_label)} ⚡",
+            f"{_rg_bar(_pct_b, _block)} {_rg(f'{_pct_b:.0f}%')}",
+            f"💾 {_rg(humanbytes(_done_b))}/{_rg(humanbytes(_total_b))}"
+            f"  🚀 {_rg(humanbytes(_speed_b or 0))}/{_rg('s')}",
+            f"⏳ {_rg('Baki:')} {_rg(humanbytes(_left_b))} • {_rg(_eta_b)}",
+        ]
+        return _out
+
+    _dl_total = getattr(stats, "dl_total", 0) or 0
+    _ul_total = getattr(stats, "ul_total", 0) or 0
+    _dl_age = now - (getattr(stats, "dl_updated", 0) or 0)
+    _ul_age = now - (getattr(stats, "ul_updated", 0) or 0)
+    # Chal raha download hamesha dikhe. Khatam download upload ke
+    # dauraan bhi dikhe (wahi file), par purana stale bar na atke.
+    _show_dl = bool(_dl_total and (
+        (getattr(stats, "dl_done", 0) or 0) < _dl_total
+        or _dl_age <= 20
+        or (_ul_total and _ul_age <= 20
+            and getattr(stats, "dl_file", "") == getattr(stats, "ul_file", ""))))
+    _show_ul = bool(_ul_total and (
+        (getattr(stats, "ul_done", 0) or 0) < _ul_total or _ul_age <= 20))
+    _sections = []
+    if _show_dl:
+        _sections.append(_transfer_lines(
+            "DOWNLOADING", "📥", "🟨", getattr(stats, "dl_file", ""),
+            getattr(stats, "dl_done", 0), _dl_total,
+            getattr(stats, "dl_speed", 0)))
+    if _show_ul:
+        _sections.append(_transfer_lines(
+            "UPLOADING", "📤", "🟩", getattr(stats, "ul_file", ""),
+            getattr(stats, "ul_done", 0), _ul_total,
+            getattr(stats, "ul_speed", 0)))
+    if not _sections and getattr(stats, "cur_total", 0):
+        # purane stats object ke liye fallback bar
+        _is_dl = "Download" in (stats.cur_op or "")
+        _sections.append(_transfer_lines(
+            "DOWNLOADING" if _is_dl else "UPLOADING",
+            "📥" if _is_dl else "📤",
+            "🟨" if _is_dl else "🟩",
+            "file", stats.cur_done, stats.cur_total, stats.cur_speed or 0))
+    for _sec in _sections:
+        _lines += [_RG_DIV] + _sec
+    _lines += [
+        _RG_DIV,
+        f"📊 {_rg_bar(pct)} {_rg(f'{pct:.0f}%')}",
+        f"✅ {_rg(f'{done}/{total}')}  ❌ {_rg(fail)}  ⏭ {_rg(skipped)}",
+        f"⏳ {_rg('Bachi files:')} {_rg(remaining)} • "
+        f"{_rg('Total ETA:')} {_rg(('~' + eta_str) if eta_str != '—' else '—')}",
+        f"⌛ {_rg('Chala time:')} {_rg(time_formatter(int(elapsed) * 1000))}",
+        f"👑 {_rg('Powered by VILLAN')}",
+    ]
+    return "\n".join(_lines)
+
+
+def _completion_text(stats, title="Transfer Complete!"):
+    """v175: Royal Gold completion report — kitni gayi, kitni
+    fail/skip, total time, reh gayi file IDs."""
+    _elapsed = max(time.time() - stats.start, 0)
+    _lines = _rg_header() + [
+        _RG_DIV,
+        f"✅ {_rg(title)}",
+        f"📊 {_rg('Total:')} {_rg(stats.total)}",
+        f"✅ {_rg(f'{stats.ok}/{stats.total}')}  ❌ {_rg(stats.fail)}  "
+        f"⏭ {_rg(getattr(stats, 'skipped', 0))}",
+        f"⌛ {_rg('Total time:')} {_rg(time_formatter(int(_elapsed) * 1000))}",
+    ]
+    _failed = sorted({int(x) for x in getattr(stats, "failed_ids", [])})
+    if _failed:  # reh gayi files report me saaf, numberwise
+        _shown = ", ".join(str(x) for x in _failed[:20])
+        if len(_failed) > 20:
+            _shown += f" ... (+{len(_failed) - 20} aur, poori list neeche)"
+        _lines.append(f"❌ {_rg('Reh gayi file IDs:')} `{_shown}`")
+    _lines += [_RG_DIV, f"👑 {_rg('Powered by VILLAN')}"]
+    return "\n".join(_lines)
+
+
+async def _update_batch_status(status_msg, stats, force=False,
+                               title="PRO TURBO TRANSFER", skip_folder=False):  # v173
+    """Pinned batch status message ko live update karo.
+    v173: har 1 sec me max 1 edit, card par control button bhi rahenge,
+    aur abhi chal rahi file ka hua/baki/speed bhi dikhega."""
     now = time.time()
     async with stats.lock:
-        if not force and (now - stats._last_status_update) < 3:
+        if not force and (now - stats._last_status_update) < 1:
             return
         stats._last_status_update = now
-        done, ok, fail, total = stats.done, stats.ok, stats.fail, stats.total
-        elapsed = max(now - stats.start, 1)
-    pct = (done * 100 / total) if total > 0 else 0
-    filled = int(pct // 10)
-    bar = ("🟩" * filled + "⬜" * (10 - filled))
-    # ETA
-    remaining = total - done
-    per_file = elapsed / max(done, 1)
-    eta_s = int(remaining * per_file)
-    eta_str = time_formatter(eta_s * 1000) if done > 0 else "—"
-    # v97 SRC style: wahi numbers (progress/bar/ok/fail/ETA), naya format.
-    # Speed isme nahi dikhate — stats me speed track nahi hoti, jhoothi
-    # speed likhna galat hoga.
-    _spin = ["◐", "◑", "◒", "◓"][int(now) % 4]  # v153 ghumta spinner
-    _act = getattr(stats, "activity", "") or ""
-    _act_age = int(now - getattr(stats, "activity_time", now))
-    text = (
-        f"🔥 𝐏𝐑𝐎 𝐓𝐔𝐑𝐁𝐎 𝐓𝐑𝐀𝐍𝐒𝐅𝐄𝐑 𝐏𝐈𝐏𝐄𝐋𝐈𝐍𝐄 🔥 {_spin}\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"🔴 LIVE: {_act} ({_act_age}s pehle)\n"
-        f"📊 Progress: `{done}/{total}`\n"
-        f"{bar} `{pct:.0f}%`\n"
-        f"✅ Transferred: `{ok}` | ❌ Failed: `{fail}`\n"
-        f"⏳ Bacha: `{remaining}`\n"
-        f"⏱️ Time Remaining: `{('~' + eta_str) if eta_str != '—' else '—'}`\n"
-        "⏹ Cancel: `/cancel`"
-    )
-    await safe_edit(status_msg, text)
-
+    _kb = (_control_kb(stats.uid, skip_folder=skip_folder)
+           if getattr(stats, "uid", None) else None)
+    await safe_edit(status_msg, _status_card_text(stats, title=title),
+                    reply_markup=_kb)
 
 # --- LIVE PROGRESS TRACKER (file + batch dashboard) ---
 async def _premium_card(uid, bot_client=None):
@@ -2183,8 +2420,8 @@ async def progress_bar(
     # jaisa). Har line _fancy() se guzarti hai, isliye saare akshar +
     # number bold dikhte hain. Numbers sab asli hain (bytes/speed/ETA/
     # counts).
-    filled = int(percentage // 10)
-    _bar = "▶" * filled + "▷" * (10 - filled)
+    # v175: Royal Gold bar — downloading gold 🟨, uploading hara 🟩
+    _bar = _rg_bar(percentage, "🟩" if "Upload" in (action_title or "") else "🟨")
 
     remaining_bytes = max(total - current, 0)
     time_left = round(remaining_bytes / speed) if speed > 0 else 0
@@ -2192,6 +2429,14 @@ async def progress_bar(
     # Message ID nikalo (action_title me "ID `123`" format me hai)
     _mid = re.search(r"ID `(\d+)`", action_title or "")
     mid_str = _mid.group(1) if _mid else "—"
+    # v174: action title ke aakhir me "• file naam" ho to wahi naam
+    # card par dikhao; na ho to ID se pehchan rakho.
+    _fname = ""
+    _title_parts = [x.strip() for x in (action_title or "").split("•")]
+    if len(_title_parts) > 2:
+        _fname = _title_parts[-1].strip(" `")
+    if not _fname:
+        _fname = f"ID {mid_str}"
 
     # UPLOADING ya DOWNLOADING
     op = "UPLOADING" if "Upload" in (action_title or "") else "DOWNLOADING"
@@ -2202,56 +2447,54 @@ async def progress_bar(
                               f"• {humanbytes(speed)}/s "
                               f"• bacha ~{time_formatter(time_left * 1000)}")
             stats.activity_time = now
+            # v173: pinned card ke liye live bytes/speed (per second)
+            stats.cur_op = "📤 Upload" if op == "UPLOADING" else "📥 Download"
+            stats.cur_done = current
+            stats.cur_total = total
+            stats.cur_speed = speed
+            # v174: alag Downloading/Uploading bar ka live data
+            if op == "UPLOADING":
+                stats.ul_file = _fname
+                stats.ul_done = current
+                stats.ul_total = total
+                stats.ul_speed = speed
+                stats.ul_updated = now
+            else:
+                stats.dl_file = _fname
+                stats.dl_done = current
+                stats.dl_total = total
+                stats.dl_speed = speed
+                stats.dl_updated = now
         except Exception:
             pass
 
-    _body = [
-        _fancy(f"➤ {op} ➤ {percentage:.0f}%"),
-        "",
-        _bar,
-        _fancy(f"➤ Size: {humanbytes(current)} / {humanbytes(total)}"),
-        _fancy(f"➤ Speed: {humanbytes(speed)}/s"),
-        _fancy(f"➤ ETA: {time_formatter(time_left * 1000)}"),
-        _fancy(f"➤ ID: {mid_str}"),
+    # v175: Royal Gold destination card — wahi premium look jo
+    # pinned card par hai.
+    _lines = _rg_header() + [_RG_DIV]
+    if stats is not None and getattr(stats, "folder", ""):
+        _lines.append(f"📂 {_rg_name(stats.folder)}")
+    _lines += [
+        f"🎬 {_rg_name(_fname)}",
+        f"🆔 {_rg('ID:')} {_rg(mid_str)}",
+        _RG_DIV,
+        f"{'📤' if op == 'UPLOADING' else '📥'} {_rg(op)} ⚡",
+        f"{_bar} {_rg(f'{percentage:.0f}%')}",
+        f"💾 {_rg(humanbytes(current))}/{_rg(humanbytes(total))}"
+        f"  🚀 {_rg(humanbytes(speed))}/{_rg('s')}",
+        f"⏳ {_rg('Baki:')} {_rg(humanbytes(remaining_bytes))} • "
+        f"{_rg(time_formatter(time_left * 1000))}",
     ]
     if stats is not None and getattr(stats, "total", 0):
         _cur = min(stats.done + 1, stats.total)
-        # v114: bacha hua bhi dikhao — kitna nikla (✅ ok) / kitna bacha (⏳).
         _left = max(stats.total - stats.done, 0)
-        _body.append(_fancy(
-            f"➤ File: {_cur}/{stats.total} • ✅ {stats.ok} • ⏳ {_left} • ❌ {stats.fail}"))
-    # Animation frame: tick-based — har edit par spinner ek kadam aage
-    # (◐ -> ◑ -> ◒ -> ◓). DM + dest dono ko ek hi call me wahi frame
-    # milta hai.
-    _spin_frames = ["◐", "◑", "◒", "◓"]
-    _si = _tick % len(_spin_frames)
-    # v132: user ki demand — VILLAN ke DONO side gol (spinner).
-    # Dayein wala mirror me ghumta hai (ulta phase), taaki dono gol
-    # ek dusre ki taraf ghumte hue lagen. Header ki lambai har frame
-    # me same rehti hai (dono side ek-ek char hi hai).
-    _header = _fancy(f"SRC BOT BY MR {_spin_frames[_si]} VILLAN "
-                     f"{_spin_frames[(-_si) % len(_spin_frames)]}")
-    # v119: footer wapas — har side 5 dots (3 ki jagah), ● ek-ek karke
-    # (bari bari) aage-peeche chalta hai (ping-pong: bahar -> andar ->
-    # bahar, koi jump nahi). Dono side mirror me chalte hain.
-    _ping = [0, 1, 2, 3, 4, 3, 2, 1]
-    _p = _ping[_tick % len(_ping)]
-    _ld = ["●" if i == _p else "○" for i in range(5)]
-    _rd = ["●" if i == (4 - _p) else "○" for i in range(5)]
-    _footer = _fancy(f"{' '.join(_ld)} VILLAN {' '.join(_rd)}")
-    # v120: user ka pasted card — poora 14-line card wapas (header divider,
-    # blank line, footer divider, bottom border). Border 24 ═ (user ke
-    # paste jaisi — 26 chars, phone par kabhi wrap nahi hogi). Footer 5
-    # dots + ping-pong blink (v119) waise hi.
-    _w = max(len(x) for x in [_header] + _body + [_footer])
-    _bw = min(_w, 24)
-    _top = "╔" + "═" * _bw + "➤"
-    _div = "╠" + "═" * _bw + "➤"
-    _bot = "╚" + "═" * _bw + "➤"
-    lines = [_top, "║ " + _header.center(_bw), _div]
-    lines += ["║ " + x for x in _body]
-    lines += [_div, "║ " + _footer.center(_bw), _bot]
-    _text = "\n".join(lines)
+        _lines += [
+            _RG_DIV,
+            f"✅ {_rg(f'{_cur}/{stats.total}')}  ❌ {_rg(stats.fail)}  "
+            f"⏭ {_rg(getattr(stats, 'skipped', 0))}",
+            f"⏳ {_rg('Bachi files:')} {_rg(_left)}",
+        ]
+    _lines += [_RG_DIV, f"👑 {_rg('Powered by VILLAN')}"]
+    _text = "\n".join(_lines)
     # v118 SPEED: beech wale edits background me — upload inka wait na kare.
     # Aakhri edit (100%) await karo, taaki wo "✅ Sent" se pehle pakka lage.
     if current == total:
@@ -2307,6 +2550,8 @@ async def _fetch_chunk(user_client, src_chat, id_chunk):
             msgs = await asyncio.wait_for(
                 user_client.get_messages(src_chat, list(id_chunk)),
                 timeout=90)  # v152: scan hang na ho
+            if not isinstance(msgs, list):  # v175: single message guard
+                msgs = [msgs] if msgs else []
             out = {}
             for m in msgs:
                 if m and not m.empty and m.id:
@@ -2442,6 +2687,19 @@ def _info_from_raw_message(raw_message, target_msg, msg_id):
     }
 
 
+def _is_empty_msg176(m):  # v176: khali/deleted/service = kuch nahi hai
+    """True matlab is ID par na video, na PDF, na text — verify karke
+    turant skip karo, download/retry/gap ka timepass bilkul nahi."""
+    if not m or getattr(m, "empty", False):
+        return True
+    if getattr(m, "service", None) is not None:
+        return True
+    if getattr(m, "media", None):
+        return False
+    _t176 = getattr(m, "text", None) or getattr(m, "caption", None) or ""
+    return not (isinstance(_t176, str) and _t176.strip())
+
+
 async def fetch_one(user_client, src_chat, msg_id, preloaded=None):
     """Message ka metadata + file_id lao. Download MAT karo (fast path ke liye).
     preloaded: chunk-fetch se aaya Message object (network call skip hoti hai),
@@ -2501,6 +2759,9 @@ async def fetch_one(user_client, src_chat, msg_id, preloaded=None):
         # folder bana, pin hua type) — fail ginna galat tha, skipped hai.
         print(f"[SKIP] msg {msg_id}: service message hai, video nahi — skipped", flush=True)
         return "SERVICE"
+    if _is_empty_msg176(target_msg):  # v176: khali ID par Raw API call bhi nahi
+        print(f"[SKIP] msg {msg_id}: EMPTY (na media, na text) — turant skip", flush=True)
+        return "EMPTY"
     _info = _info_from_msg(target_msg, msg_id)
     if _info is None:
         # High-level Pyrogram parser se text/caption na mile to Raw API se
@@ -2694,7 +2955,7 @@ async def download_file_classic(user_client, info, prog_msg, stats=None, uid=Non
             progress=progress_bar,
             progress_args=(
                 prog_msg, start_time, last_update,
-                f"📥 Downloading • ID `{msg_id}`", stats, uid, bot_client, dm_prog,
+                f"📥 Downloading • ID `{msg_id}` • {info.get('file_name', 'file')}", stats, uid, bot_client, dm_prog,  # v174
             ),
         )
         if not file_path or not os.path.exists(file_path):
@@ -3087,7 +3348,7 @@ async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, d
         start_time = time.time()
         last_update = [time.time()]
         _last_log = [time.time()]  # v152: har 20s log line
-        label = f"📥 Downloading • ID `{msg_id}`"
+        label = f"📥 Downloading • ID `{msg_id}` • {info.get('file_name', 'file')}"  # v174
         f = open(dl_path, "wb")
         try:
             # v154 SPEED PIPELINE: wave system me sabse dheema part poori
@@ -3187,7 +3448,7 @@ async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, d
                             stats.activity_time = time.time()
                         except Exception:
                             pass
-                if prog_msg is not None:
+                if prog_msg is not None or stats is not None or dm_prog is not None:  # v174: pinned card bar bhi chale
                     try:
                         await progress_bar(
                             min(downloaded[0], file_size), file_size,
@@ -3370,7 +3631,7 @@ async def download_file(user_client, info, prog_msg, stats=None, uid=None, bot_c
                     f"⏳ Telegram limit — {_fw}s wait, phir dobara try • ID `{msg_id}`")
             except Exception:
                 pass
-        if not await _flood_sleep(_fw, cancel_event):  # v172: cap + cancel
+        if not await _flood_sleep(_fw, cancel_event, stats=stats):  # v172/v173: cap + cancel + countdown
             return result
         info["download_error"] = None
         info["file_path"] = None
@@ -3623,14 +3884,14 @@ async def _raw_send_to_topic(client, peer, topic_id, kind, file_id=None,
                         access_hash=fid.access_hash,
                         file_reference=fid.file_reference or b""))
         elif file_path and os.path.exists(file_path):
-            if prog_msg is not None:
+            if prog_msg is not None or stats is not None or dm_prog is not None:  # v174
                 _up_start = time.time()
                 _up_last = [time.time()]
                 uploaded = await client.save_file(
                     file_path, progress=progress_bar,
                     progress_args=(
                         prog_msg, _up_start, _up_last,
-                        f"🚀 Uploading • ID `{info.get('msg_id')}`", stats, None, None, dm_prog))
+                        f"🚀 Uploading • ID `{info.get('msg_id')}` • {info.get('file_name') or os.path.basename(file_path)}", stats, None, None, dm_prog))  # v174
             else:
                 uploaded = await client.save_file(file_path)
             mime, _ = mimetypes.guess_type(file_path)
@@ -4290,7 +4551,7 @@ async def upload_one(client, userbot, uid, dest_chat, topic_id, status_msg, info
                 last_update = [time.time()]
                 start_time = time.time()
                 pa = (prog_msg, start_time, last_update)
-                title = f"🚀 Uploading • ID `{info.get('msg_id')}`"
+                title = f"🚀 Uploading • ID `{info.get('msg_id')}` • {info.get('file_name', 'file')}"  # v174
                 prog = {"progress": progress_bar,
                         "progress_args": pa + (title, stats, uid, client, dest_prog_msg)}
             else:
@@ -4342,7 +4603,7 @@ async def upload_one(client, userbot, uid, dest_chat, topic_id, status_msg, info
                 break
             except FloodWait as e:
                 print(f"[UPLOAD] msg {info.get('msg_id')}: FloodWait {e.value}s (try {_up_try + 1}/2)", flush=True)
-                if _up_try == 1 or not await _flood_sleep(e.value):
+                if _up_try == 1 or not await _flood_sleep(e.value, stats=stats):  # v173 countdown
                     _clean()
                     return False
             except Exception as e:
@@ -4413,7 +4674,7 @@ async def upload_one(client, userbot, uid, dest_chat, topic_id, status_msg, info
     except FloodWait as e:
         # v172: bada FloodWait cap par — ghanton sleep nahi, file fail
         print(f"[BATCH FAIL] msg {info.get('msg_id')}: Upload FloodWait {e.value}s", flush=True)
-        await _flood_sleep(e.value)
+        await _flood_sleep(e.value, stats=stats)  # v173 countdown
         return False
     except Exception as e:
         print(f"Upload error on {info.get('msg_id')}: {e}", flush=True)
@@ -4578,14 +4839,19 @@ async def _archive_source_link(client, topic_id, src_chat, start_id, end_id, own
 _RESUME_LOCK = set()
 
 
-def _batch_save_progress(uid, src_chat, start_id, end_id, last_done_id, public_fast=False):
+def _batch_save_progress(uid, src_chat, start_id, end_id, last_done_id, public_fast=False, running=True, dest_override=None, only_topic=None):  # v173
     try:
         def _mut(data):  # v172: atomic read-modify-write
             if not isinstance(data, dict):
                 data = {}
+            _old173 = data.get(str(uid)) or {}
             data[str(uid)] = {
                 "src_chat": src_chat, "start_id": start_id, "end_id": end_id,
                 "last_done_id": last_done_id, "public_fast": bool(public_fast),
+                "running": bool(running),  # v173: restart par auto-resume sirf chalte kaam ka
+                # v173: dest/folder yaad rakho, baad wale save use mitayen nahi
+                "dest_override": dest_override if dest_override is not None else _old173.get("dest_override"),
+                "only_topic": only_topic if only_topic is not None else _old173.get("only_topic"),
             }
             return data
         _update_store(BATCH_RESUME_FILE, {}, _mut)
@@ -4664,9 +4930,119 @@ async def _handle_resume(client, uid, trigger_msg):
         else:
             status_msg = await client.send_message(
                 uid, f"▶️ **Batch resumed!**\n`{next_id}` se `{end_id}` tak.")
-        await run_batch(client, uid, src_chat, next_id, end_id, status_msg, public_fast=public_fast)
+        await run_batch(client, uid, src_chat, next_id, end_id, status_msg, public_fast=public_fast,
+                        only_topic=entry.get("only_topic"),  # v173
+                        dest_override=entry.get("dest_override"))
     finally:
         _RESUME_LOCK.discard(uid)
+
+
+def _clone_save_resume(uid, ctx):
+    """v173: chal rahe clone ka record — bot restart ho jaye to wahi
+    dest group/channel me dedup ke saath wahi se aage badhega."""
+    try:
+        def _mut(data):
+            if not isinstance(data, dict):
+                data = {}
+            data[str(uid)] = dict(ctx, running=True)
+            return data
+        _update_store(CLONE_RESUME_FILE, {}, _mut)
+    except Exception as e:
+        print(f"[CLONE-RESUME] save fail: {e}", flush=True)
+
+
+def _clone_clear_resume(uid):
+    try:
+        _update_store(CLONE_RESUME_FILE, {},
+                      lambda d: (d.pop(str(uid), None), d)[1] if isinstance(d, dict) else {})
+    except Exception:
+        pass
+
+
+async def _run_failed_retry(client, uid):
+    """v173: 🔁 Failed Retry button — sirf fail hui files dobara.
+    Batch me fail IDs ki range dobara chalti hai, dedup se jo copy ho
+    chuki hain wo skip ho jayengi. Clone me wahi dest reuse hoga."""
+    ctx = FAILED_RETRY.get(uid)
+    if not ctx or not ctx.get("failed_ids"):
+        await client.send_message(uid, "❌ Koi failed list nahi mili — pehle ek copy chalao.")
+        return
+    if uid in ACTIVE_BATCHES or uid in CLONE_ACTIVE:
+        await client.send_message(uid, "⚠️ Pehle chal raha kaam khatam hone do, phir Failed Retry dabao.")
+        return
+    _fids = sorted({int(x) for x in ctx["failed_ids"]})  # v174: manual retry bhi numberwise
+    status_msg = await client.send_message(
+        uid, f"🔁 **Failed Retry shuru** — `{len(_fids)}` file dobara try hongi...")
+    if ctx.get("kind") == "clone":
+        await run_clone(client, uid, ctx.get("src_chat"), status_msg,
+                        only_topic=ctx.get("only_topic"),
+                        range_start=ctx.get("range_start"),
+                        range_end=ctx.get("range_end"),
+                        dest_override=ctx.get("dest_override"),
+                        dest_channel=ctx.get("dest_channel"))
+    else:
+        await run_batch(client, uid, ctx.get("src_chat"),
+                        min(_fids), max(_fids), status_msg,
+                        public_fast=bool(ctx.get("public_fast")),
+                        only_topic=ctx.get("only_topic"),
+                        dest_override=ctx.get("dest_override"))
+
+
+async def _auto_resume_pending(client):
+    """v173: bot restart/redeploy ke baad jo batch/clone beech me chal
+    raha tha (running=True), wo apne aap wahi se aage badhega.
+    User ke khud roke hue kaam (running=False) auto nahi chalenge."""
+    await asyncio.sleep(20)
+    try:
+        _data = _load_json(BATCH_RESUME_FILE, {})
+        if isinstance(_data, dict):
+            for _uid_s, _e in list(_data.items()):
+                try:
+                    _uid = int(_uid_s)
+                    if not isinstance(_e, dict) or not _e.get("running"):
+                        continue
+                    _next = int(_e.get("last_done_id", 0)) + 1
+                    _end = int(_e.get("end_id", 0))
+                    if _next > _end or _uid in ACTIVE_BATCHES or not _is_allowed(_uid):
+                        continue
+                    _msg = await client.send_message(
+                        _uid, f"🔄 **Bot restart hua tha — batch auto-resume ho raha hai**\n"
+                              f"`{_next}` se `{_end}` tak, wahi se jahan ruka tha.")
+                    asyncio.create_task(run_batch(
+                        client, _uid, _e.get("src_chat"), _next, _end, _msg,
+                        public_fast=bool(_e.get("public_fast")),
+                        only_topic=_e.get("only_topic"),  # v173
+                        dest_override=_e.get("dest_override")))
+                    print(f"[AUTO-RESUME] batch uid={_uid} {_next}-{_end}", flush=True)
+                except Exception as _ae:
+                    print(f"[AUTO-RESUME] batch fail: {_ae}", flush=True)
+    except Exception as e:
+        print(f"[AUTO-RESUME] batch scan fail: {e}", flush=True)
+    try:
+        _cdata = _load_json(CLONE_RESUME_FILE, {})
+        if isinstance(_cdata, dict):
+            for _uid_s, _e in list(_cdata.items()):
+                try:
+                    _uid = int(_uid_s)
+                    if not isinstance(_e, dict) or not _e.get("running"):
+                        continue
+                    if _uid in CLONE_ACTIVE or not _is_allowed(_uid):
+                        continue
+                    _msg = await client.send_message(
+                        _uid, "🔄 **Bot restart hua tha — folder copy auto-resume ho rahi hai**\n"
+                              "Jo copy ho chuka hai wo dedup se skip hoga, baaki wahi se aage badhega.")
+                    asyncio.create_task(run_clone(
+                        client, _uid, _e.get("src_chat"), _msg,
+                        only_topic=_e.get("only_topic"),
+                        range_start=_e.get("range_start"),
+                        range_end=_e.get("range_end"),
+                        dest_override=_e.get("dest_override"),
+                        dest_channel=_e.get("dest_channel")))
+                    print(f"[AUTO-RESUME] clone uid={_uid}", flush=True)
+                except Exception as _ae:
+                    print(f"[AUTO-RESUME] clone fail: {_ae}", flush=True)
+    except Exception as e:
+        print(f"[AUTO-RESUME] clone scan fail: {e}", flush=True)
 
 
 def _parse_channel_input(text):
@@ -5122,7 +5498,8 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
 
     ids = range(start_id, end_id + 1)  # v172: list nahi, range object
     total = len(ids)
-    _batch_save_progress(owner_id, src_chat, start_id, end_id, start_id - 1, public_fast)
+    _batch_save_progress(owner_id, src_chat, start_id, end_id, start_id - 1, public_fast,
+                         dest_override=dest_override, only_topic=only_topic)  # v173
     # v51: naya batch purane batch ko rok de. Pehle purana batch chalta
     # rehta tha (cancel event overwrite ho jata tha) aur badi file ka
     # download bandwidth khata rehta tha, jisse naye batch ki download
@@ -5142,7 +5519,7 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
         BATCH_TASKS[owner_id] = asyncio.current_task()  # v146
     except Exception:
         pass
-    stats = BatchStats(total)
+    stats = BatchStats(total, uid=owner_id)  # v173
     # Settings: agar user ne chat ID set kiya hai to files wahi jayengi.
     # v101: dest_override (auto-dest channel) ho to wahi pehle chalega.
     dest_chat = dest_override or get_settings(owner_id)["chat_id"] or owner_id
@@ -5219,7 +5596,7 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
         # (default 100) messages, pehle har message par alag call thi.
         async def _heartbeat():  # v160: card hamesha zinda, atka na lage
             while not cancel_event.is_set():
-                await asyncio.sleep(10)
+                await asyncio.sleep(2)  # v173: live speed/baki har 2s
                 try:
                     if time.time() - stats.activity_time > 20:
                         _set_activity(stats, "⏳ Kaam chal raha hai...")
@@ -5233,6 +5610,15 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
             stats.activity = f"🔍 Scan ho raha hai... {i}/{len(ids)} IDs"
             stats.activity_time = time.time()
             fetched = await _fetch_chunk(fetch_client, src_chat, chunk)
+            if (fetched is None or fetched == "BREAK") and is_public \
+                    and userbot and fetch_client is client:
+                # v175: public group/channel bot ko na dikhe to
+                # user ke account se fetch karo, batch fail na ho
+                _alt175 = await _fetch_chunk(userbot, src_chat, chunk)
+                if isinstance(_alt175, dict):
+                    print("[PUBLIC] bot se fetch fail, userbot se chalega", flush=True)
+                    fetch_client = userbot
+                    fetched = _alt175
             if fetched == "BREAK":
                 await client.send_message(
                     owner_id,
@@ -5243,10 +5629,47 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
             # v142/v144 PUBLIC BATCH COPY: 25-25 ke hisso me ek call.
             # Service message skip, baki copy. Hissa fail ho to usi
             # hisse ke liye purana ek-ek wala rasta (dedup se bachega).
-            _fwd_ids = [mid for mid in chunk
+            # v174: public forward hamesha numberwise (chhota ID pehle)
+            _fwd_ids = sorted(mid for mid in chunk
                         if fetched and mid in fetched
                         and (getattr(fetched[mid], "media", None)
-                             or getattr(fetched[mid], "text", None))]
+                             or getattr(fetched[mid], "text", None)))
+            _bulk_ok_ids = set()  # v174: bulk se ja chuki files ki ginati
+            # v176: chunk fetch (hisse me) se hi pata hai konsi ID khali
+            # hai — unpar per-ID fetch/retry/gap/save ka timepass nahi hoga.
+            _empty176 = set()
+            _bulk_skipped176 = set()
+            if isinstance(fetched, dict):
+                _empty176 = {mid for mid in chunk
+                             if mid not in fetched
+                             or _is_empty_msg176(fetched[mid])}
+            if _empty176 and len(_empty176) == len(chunk):
+                # v176: poora hissa khali — ek saath skip, gap bhi nahi
+                if pending_task is not None:
+                    try:
+                        pending_task.cancel()
+                    except Exception:
+                        pass
+                    pending_task = None
+                    if pending_holder is not None:
+                        _cleanup_prepared(pending_holder)
+                        _drop_holder(holders, pending_holder)
+                        pending_holder = None
+                _skipped_n += len(chunk)
+                stats.skipped = _skipped_n
+                async with stats.lock:
+                    stats.done += len(chunk)
+                for _m176 in chunk:
+                    _dedup_mark(_dedup_k, _m176)
+                _set_activity(
+                    stats,
+                    f"⏭️ Khali ID skip ho rahe hain ({len(chunk)} khali, "
+                    f"kul skip {_skipped_n})")
+                _batch_save_progress(owner_id, src_chat, start_id, end_id,
+                                     chunk[-1], public_fast)
+                await _update_batch_status(status_msg, stats)
+                i += len(chunk)
+                continue
             if (public_fast and fetched and len(_fwd_ids) > 1
                     and only_topic is None
                     and not any(_dedup_seen(_dedup_k, mid) for mid in _fwd_ids)):
@@ -5260,27 +5683,70 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
                     await _wait_if_paused(owner_id, cancel_event)
                     _chunk_done = True
                     _sent_all = []
-                    for _sub_start in range(0, len(_fwd_ids), 25):
-                        _sub = _fwd_ids[_sub_start:_sub_start + 25]
+                    # v173: public fast — 50-50 ke bade hisse ek call me
+                    for _sub_start in range(0, len(_fwd_ids), 50):
+                        _sub = _fwd_ids[_sub_start:_sub_start + 50]
                         try:
-                            _sent142 = await client.forward_messages(
-                                dest_chat, src_chat, list(_sub),
-                                drop_author=True)
-                            _n142 = len(_sent142) if isinstance(_sent142, list) else 1
+                            try:
+                                _sent142 = await fetch_client.forward_messages(  # v175
+                                    dest_chat, src_chat, list(_sub),
+                                    drop_author=True)
+                            except FloodWait as _fw173:
+                                # v173: FloodWait par card par countdown,
+                                # phir wahi hissa ek baar aur try — seedha
+                                # ek-ek wale slow raste par nahi girenge.
+                                _gap_flood(owner_id)
+                                _set_activity(stats, f"⏳ FloodWait {_fw173.value}s — public copy ruki hai")
+                                await _update_batch_status(status_msg, stats, force=True)
+                                if not await _flood_sleep(_fw173.value, cancel_event, stats=stats):
+                                    raise
+                                _sent142 = await fetch_client.forward_messages(  # v175
+                                    dest_chat, src_chat, list(_sub),
+                                    drop_author=True)
+                            _sent_list142 = (_sent142 if isinstance(_sent142, list)
+                                             else [_sent142])
+                            _n142 = len(_sent_list142)
                             if _n142 < len(_sub):
-                                # v172: aadhi copy par koi ID dedup mark
-                                # NAHI hoga — pehle pehle-utne ID mark ho
-                                # jate the, beech wali file chup-chaap miss
-                                # ho jati thi aur dobara kabhi nahi aati thi.
-                                # Ab poora hissa ek-ek wale raste se jayega
-                                # (kuch duplicate aa sakte hain, miss nahi).
-                                print(f"[PUBLIC] batch copy aadhi ({_n142}/{len(_sub)}), poora hissa ek-ek jayega", flush=True)
+                                # v174 ORDER FIX: aadha hissa dest me
+                                # reh gaya to bachi file baad me ghusegi
+                                # aur numberwise order bigdega. Isliye
+                                # aadhe bheje message hata kar wahi
+                                # hissa neeche ek-ek karke numberwise
+                                # bhejo. Delete na ho paye to jo source
+                                # ID pakke pehchane jayen unhe dedup
+                                # mark karo, duplicate na aaye.
+                                print(f"[PUBLIC] batch copy aadhi ({_n142}/{len(_sub)}), order bachane ke liye ek-ek jayega", flush=True)
+                                _set_activity(stats, "🔁 Public copy aadhi hui, numberwise ek-ek try ho raha hai...")
+                                await _update_batch_status(status_msg, stats, force=True)
+                                _partial_ids142 = [getattr(_x, "id", None)
+                                                   for _x in _sent_list142
+                                                   if isinstance(getattr(_x, "id", None), int)]
+                                _partial_deleted142 = False
+                                if _partial_ids142:
+                                    try:
+                                        await fetch_client.delete_messages(  # v175
+                                            dest_chat, _partial_ids142)
+                                        _partial_deleted142 = True
+                                    except Exception as _del_e142:
+                                        print(f"[PUBLIC] aadhe message delete fail: {_del_e142}", flush=True)
+                                if not _partial_deleted142:
+                                    # v175: drop_author par forward id
+                                    # nahi milta — file pehchan se
+                                    # mark karo, duplicate na aaye
+                                    _identified175 = _forwarded_source_ids(
+                                        _sent_list142,
+                                        [fetched[_i] for _i in _sub
+                                         if fetched and _i in fetched])
+                                    for _src_id142 in _identified175:
+                                        if _src_id142 in _sub:
+                                            _dedup_mark(_dedup_k, _src_id142)
+                                            _bulk_ok_ids.add(_src_id142)
                                 _chunk_done = False
                                 break
                             for _m142 in _sub:
                                 _dedup_mark(_dedup_k, _m142)
-                            if isinstance(_sent142, list):
-                                _sent_all.extend(_sent142)
+                                _bulk_ok_ids.add(_m142)  # v174
+                            _sent_all.extend(_sent_list142)  # v175: single file bhi log/pin me
                         except FloodWait as _e142:
                             _gap_flood(owner_id)
                             print(f"[PUBLIC] v144 batch copy FloodWait {_e142.value}s, ek-ek wala rasta chalega", flush=True)
@@ -5298,6 +5764,7 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
                             stats.done += len(chunk)
                             stats.ok += len(_fwd_ids)
                         _skipped_n += _svc_n
+                        stats.skipped = _skipped_n  # v173
                         for _m142 in chunk:
                             _dedup_mark(_dedup_k, _m142)
                         try:
@@ -5346,6 +5813,44 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
             for ci, mid in enumerate(chunk):
                 if cancel_event.is_set():
                     break
+                if mid in _bulk_skipped176:  # v176: pehle hi gin liya, koi wait nahi
+                    continue
+                if mid in _empty176 and mid not in _bulk_ok_ids:
+                    # v176: lagatar khali ID ek saath skip — na download
+                    # try, na retry, na gap, na per-ID save. File wali ID
+                    # apni numberwise jagah par hi chalegi.
+                    _run176 = []
+                    for _j176 in range(ci, len(chunk)):
+                        _rm176 = chunk[_j176]
+                        if _rm176 in _empty176 and _rm176 not in _bulk_ok_ids:
+                            _run176.append(_rm176)
+                        else:
+                            break
+                    _bulk_skipped176.update(_run176)
+                    if pending_task is not None and pending_mid in _run176:
+                        try:
+                            pending_task.cancel()
+                        except Exception:
+                            pass
+                        pending_task = None
+                        if pending_holder is not None:
+                            _cleanup_prepared(pending_holder)
+                            _drop_holder(holders, pending_holder)
+                            pending_holder = None
+                    _skipped_n += len(_run176)
+                    stats.skipped = _skipped_n
+                    async with stats.lock:
+                        stats.done += len(_run176)
+                    for _rm176 in _run176:
+                        _dedup_mark(_dedup_k, _rm176)
+                    _set_activity(
+                        stats,
+                        f"⏭️ Khali ID skip ho rahe hain ({len(_run176)} khali, "
+                        f"kul skip {_skipped_n})")
+                    _batch_save_progress(owner_id, src_chat, start_id, end_id,
+                                         _run176[-1], public_fast)
+                    await _update_batch_status(status_msg, stats)
+                    continue
                 await _wait_if_paused(owner_id, cancel_event)  # v142 /pause
                 # v139: ye ID pehle isi src->dest par copy ho chuka hai
                 # to dobara copy mat karo (duplicate rokna).
@@ -5360,9 +5865,13 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
                             _cleanup_prepared(pending_holder)
                             _drop_holder(holders, pending_holder)
                             pending_holder = None
-                    _skipped_n += 1
                     async with stats.lock:
                         stats.done += 1
+                        if mid in _bulk_ok_ids:  # v174: bulk se gayi file skipped nahi
+                            stats.ok += 1
+                    if mid not in _bulk_ok_ids:
+                        _skipped_n += 1
+                        stats.skipped = _skipped_n  # v173
                     _batch_save_progress(owner_id, src_chat, start_id, end_id, mid, public_fast)
                     await _update_batch_status(status_msg, stats)
                     continue
@@ -5389,6 +5898,7 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
                                 _drop_holder(holders, pending_holder)
                                 pending_holder = None
                         _skipped_n += 1
+                        stats.skipped = _skipped_n  # v173
                         async with stats.lock:
                             stats.done += 1
                         _batch_save_progress(owner_id, src_chat, start_id, end_id, mid, public_fast)
@@ -5436,9 +5946,40 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
                     )
                     cancel_event.set()
                     break
-                if info in ("SERVICE", "MISSING"):
+                # v174 ORDER FIX: fetch fail ho to agli file par mat
+                # badho — wahi file wahi jagah limited baar dobara try
+                # karo, taaki numberwise order na bigde.
+                _fetch_try174 = 1
+                while ((info == "OFFLINE" or info is None)
+                       and _fetch_try174 < ORDER_RETRY_ATTEMPTS
+                       and not cancel_event.is_set()):
+                    _fetch_try174 += 1
+                    _set_activity(
+                        stats,
+                        f"🔁 File {mid} fail, dobara try ho raha hai "
+                        f"({_fetch_try174}/{ORDER_RETRY_ATTEMPTS})")
+                    await _update_batch_status(status_msg, stats, force=True)
+                    await _wait_if_paused(owner_id, cancel_event)
+                    await asyncio.sleep(2)
+                    try:
+                        info = await fetch_one(fetch_client, src_chat, mid)
+                    except Exception as _fetch_e174:
+                        print(f"[ORDER-RETRY] fetch msg {mid} try {_fetch_try174} fail: {_fetch_e174}", flush=True)
+                        info = None
+                if info == "PEER_INVALID":
+                    await client.send_message(owner_id, peer_msg)
+                    cancel_event.set()
+                    break
+                if info == "BREAK":
+                    await client.send_message(
+                        owner_id,
+                        "❌ Account is not a member of this private channel.")
+                    cancel_event.set()
+                    break
+                if info in ("SERVICE", "MISSING", "EMPTY"):  # v176
                     # v150: service/deleted message fail nahi, skipped hai
                     _skipped_n += 1
+                    stats.skipped = _skipped_n  # v173
                     _dedup_mark(_dedup_k, mid)
                     async with stats.lock:
                         stats.done += 1
@@ -5461,6 +6002,7 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
                     _mt = _clone_topic_key(info.get("target_msg"))
                     if _mt != only_topic:
                         _skipped_n += 1
+                        stats.skipped = _skipped_n  # v173
                         async with stats.lock:
                             stats.done += 1
                         if info.get("tmpdir"):
@@ -5513,7 +6055,9 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
                         except Exception:
                             dest_prog_msg = None
                 # v44 PIPELINE: is file ke UPLOAD ke dauraan agli file ka
-                # download background me shuru kar do (order same rahega)
+                # download background me shuru kar do. v174: prefetch sirf
+                # download hai; upload hamesha numberwise ek-ek await
+                # hoga, agli file pehle upload nahi hogi.
                 if (pending_task is None and ci + 1 < len(chunk)
                         and mid != ids[-1] and not cancel_event.is_set()):
                     nxt = chunk[ci + 1]
@@ -5528,9 +6072,10 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
                     # dusre folder ki hote hi CURRENT file bhi bina copy
                     # hue skip ho jati thi. Ab sirf prefetch rukega.
                     _skip_prefetch = (
-                        only_topic is not None and pre_n is not None
+                        nxt in _empty176  # v176: khali ID ka prefetch timepass hai
+                        or (only_topic is not None and pre_n is not None
                         and pre_n != "MISSING"
-                        and _clone_topic_key(pre_n) != only_topic)
+                        and _clone_topic_key(pre_n) != only_topic))
                     if not _skip_prefetch:
                         h = {}
                         holders.append(h)
@@ -5543,10 +6088,48 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
                 if isinstance(info, dict):
                     info["pinned"] = mid in _pinned_ids
                 _t144 = time.time()
-                ok_one = await upload_one(
-                    client, fetch_client, owner_id, dest_chat, topic_id,
-                    status_msg, info, stats, prog_msg,
-                    fast_only=public_fast, dest_prog_msg=dest_prog_msg)
+                # v174 ORDER FIX: file fail ho to aakhir me retry karke
+                # order mat bigado. Wahi ruk kar usi file ko limited
+                # baar fresh fetch ke saath dobara try karo; phir hi
+                # agli number wali file par badho.
+                ok_one = False
+                for _try174 in range(1, ORDER_RETRY_ATTEMPTS + 1):
+                    if cancel_event.is_set():
+                        break
+                    if _try174 > 1:
+                        _set_activity(
+                            stats,
+                            f"🔁 File {mid} fail, dobara try ho raha hai "
+                            f"({_try174}/{ORDER_RETRY_ATTEMPTS})")
+                        await _update_batch_status(status_msg, stats, force=True)
+                        await _wait_if_paused(owner_id, cancel_event)
+                        await asyncio.sleep(2)
+                        try:
+                            _retry_info174 = await fetch_one(
+                                fetch_client, src_chat, mid)
+                        except Exception as _retry_e174:
+                            print(f"[ORDER-RETRY] msg {mid} fresh fetch fail: {_retry_e174}", flush=True)
+                            _retry_info174 = None
+                        if not isinstance(_retry_info174, dict):
+                            continue
+                        info = _retry_info174
+                        info["pinned"] = mid in _pinned_ids
+                    try:
+                        ok_one = await upload_one(
+                            client, fetch_client, owner_id, dest_chat, topic_id,
+                            status_msg, info, stats, prog_msg,
+                            fast_only=public_fast, dest_prog_msg=dest_prog_msg)
+                    except Exception as _up_e174:
+                        print(f"[ORDER-RETRY] msg {mid} try {_try174} fail: {_up_e174}", flush=True)
+                        ok_one = False
+                    if ok_one:
+                        break
+                if not ok_one and not cancel_event.is_set():
+                    _set_activity(
+                        stats,
+                        f"❌ File {mid} reh gayi — report me ID milegi, "
+                        "agli file numberwise chalegi")
+                    await _update_batch_status(status_msg, stats, force=True)
                 # v144: ek file me 25s se zyada laga matlab andar
                 # FloodWait wait hua hoga — smart gap badhao. Badi
                 # file download me bhi der lagti hai, isliye sirf
@@ -5614,6 +6197,19 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
                         await _wait_activity(stats, gap,
                                              "⏳ Agli file")  # v160
             i += len(chunk)
+        # v174 ORDER FIX: aakhir me fail files dobara ghusa kar
+        # numberwise order NAHI bigadenge. Har fail file apni jagah
+        # par limited retry ho chuki hai. Reh gayi IDs completion
+        # report + failed list me milengi; user chahe to Failed
+        # Retry button khud dabakar alag se chala sakta hai.
+        if stats.failed_ids and not cancel_event.is_set():
+            _failed174 = sorted({int(x) for x in stats.failed_ids})
+            _set_activity(
+                stats,
+                f"❌ {len(_failed174)} file reh gayi: "
+                + ", ".join(str(x) for x in _failed174[:10])
+                + ("..." if len(_failed174) > 10 else ""))
+            await _update_batch_status(status_msg, stats, force=True)
     except asyncio.CancelledError:
         # v146: /cancel ne task turant roka (badi file ke beech me bhi).
         # Progress pehle se save hai, resume wahi se hoga.
@@ -5661,6 +6257,10 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
             _last = (start_id + done - 1) if done > 0 else (start_id - 1)
             _batch_save_progress(owner_id, src_chat, start_id, end_id, _last, public_fast)
         _next = _last + 1
+        # v173: user ne khud roka hai — restart par auto-resume NAHI hoga,
+        # sirf Resume button se chalega.
+        _batch_save_progress(owner_id, src_chat, start_id, end_id, _last,
+                             public_fast, running=False)
         try:
             await _backup_upload("batch_resume.json", BATCH_RESUME_FILE)
         except Exception:
@@ -5685,14 +6285,22 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
             await _backup_upload("batch_resume.json", BATCH_RESUME_FILE)
         except Exception:
             pass
-        _done_text = ("✅ 𝐓𝐫𝐚𝐧𝐬𝐟𝐞𝐫 𝐂𝐨𝐦𝐩𝐥𝐞𝐭𝐞!\n"
-                      f"📊 Total: `{total}` • ✅ Success: `{ok}` | ❌ Failed: `{fail}`")
-        if _skipped_n:
-            _done_text += f"\n⏭️ Skipped: `{_skipped_n}` (dusre folder ke)"
+        stats.skipped = _skipped_n  # v173
+        _done_text = _completion_text(stats)  # v173: poori report + total time
         if _pinned_n:
             _done_text += f"\n📌 Pinned copy hue: `{_pinned_n}`"
-        await safe_edit(status_msg, _done_text)
-    await _send_failed_list(client, owner_id, stats.failed_ids, src_chat)  # v142
+        _done_rows = [[InlineKeyboardButton("🚀 Naya Copy Shuru Karo",
+                                            callback_data="home_start_batch")]]
+        if fail:
+            _done_rows.insert(0, [InlineKeyboardButton(
+                "🔁 Failed Retry Karo", callback_data="ctrl_failed_retry")])
+        await safe_edit(status_msg, _done_text,
+                        reply_markup=InlineKeyboardMarkup(_done_rows))  # v173
+    await _send_failed_list(client, owner_id, stats.failed_ids, src_chat,
+                            retry_ctx={"kind": "batch",  # v173
+                                       "dest_override": dest_override,
+                                       "public_fast": public_fast,
+                                       "only_topic": only_topic})  # v142/v173
 
 
 
@@ -6210,7 +6818,7 @@ async def _run_mkchannels_inner(client, uid, usernames, status_msg, _ev, title=N
                     break
                 _remaining = int(MKCHANNELS_GAP) - _elapsed
                 _filled = int(_elapsed / MKCHANNELS_GAP * 10) if MKCHANNELS_GAP else 10
-                _bar = "🟩" * _filled + "⬜" * (10 - _filled)
+                _bar = "🟨" * _filled + "⬛" * (10 - _filled)  # v175: Royal Gold
                 _pct = int(_elapsed / MKCHANNELS_GAP * 100) if MKCHANNELS_GAP else 100
                 _rm, _rs = divmod(_remaining, 60)
                 try:
@@ -7582,11 +8190,14 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
     _ctrl_msg = None  # v136: skip control message (neeche banta hai)
     _clone_hb = None  # v172: finally me NameError na aaye
     copied = failed = skipped = 0  # v172: early return par bhi defined
+    _clone_start173 = time.time()  # v173: completion report ka total time
+    _src_public173 = False  # v173: public group = fast forward rasta
     _free_charged_clone = free_charged  # v172: caller pehle kaat chuka ho to
     try:
         try:
             src = await userbot.get_chat(src_chat)
             src_title = getattr(src, "title", None) or str(src_chat)
+            _src_public173 = bool(getattr(src, "username", None))  # v173
         except Exception as e:
             await message_reply(status_msg, f"❌ Source group nahi khul raha: {e}\n"
                                 "Check karo ki tumhara account us group ka member hai.")
@@ -7654,6 +8265,10 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
                     if _res is None:
                         return []
                     return _res if isinstance(_res, list) else [_res]
+                except FloodWait as e:  # v176: FloodWait par sahi wait, blind retry nahi
+                    print(f"[CLONE] window fetch FloodWait {e.value}s @{_wstart}", flush=True)
+                    if not await _flood_sleep(e.value, cancel_event):
+                        break
                 except Exception as e:
                     print(f"[CLONE] window fetch try {_att + 1} fail @{_wstart}: {e}", flush=True)
                     if _att < 2:
@@ -7683,6 +8298,13 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
                 await message_reply(status_msg, "❌ Naya group nahi ban paya (koi id nahi mili).")
                 return
         dest_peer = await userbot.resolve_peer(dest_id)
+        # v173: restart auto-resume ke liye clone ka record rakho
+        _clone_save_resume(uid, {
+            "src_chat": src_chat,
+            "dest_override": (None if dest_channel else dest_id),
+            "dest_channel": dest_channel,
+            "only_topic": only_topic,
+            "range_start": range_start, "range_end": range_end})
         _dedup_k = _dedup_key(uid, src_chat, dest_id)  # v139
         # v167: LOG-GROUP COPY clone me bhi — har cloned file user ke
         # naam wale log folder me alag se bhi jayegi, purane bot jaisi.
@@ -7755,17 +8377,19 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
         copied = failed = skipped = 0
         _failed_ids = []  # v143
         # v109: dest topic card ke counts ke liye BatchStats.
-        _cstats = BatchStats(_total_ids)
+        _cstats = BatchStats(_total_ids, uid=uid)  # v173
         _clone_folder = {"name": ""}
         async def _clone_heartbeat():  # v163: folder copy live dikhe
             while not cancel_event.is_set():
-                await asyncio.sleep(10)
+                await asyncio.sleep(2)  # v173: live speed/baki
                 try:
-                    _act = getattr(_cstats, "activity", "") or "⏳ Kaam chal raha hai..."
-                    await safe_edit(status_msg,
-                        f"📂 **Folder:** `{_clone_folder['name']}`\n"
-                        f"🔴 LIVE: {_act}\n"
-                        f"Copy ho raha hai... (total ab tak: ✅ {copied} | ❌ {failed} | ⏭️ {skipped})")
+                    # v173: counts sync karke wahi stylish live card
+                    _cstats.done = copied + failed + skipped
+                    _cstats.ok, _cstats.fail, _cstats.skipped = copied, failed, skipped
+                    _cstats.folder = _clone_folder["name"]
+                    await _update_batch_status(
+                        status_msg, _cstats, force=True,
+                        title="FOLDER COPY", skip_folder=True)
                 except Exception:
                     pass
         _clone_hb = asyncio.create_task(_clone_heartbeat())
@@ -7816,6 +8440,124 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
             return None
         async def _copy_buckets(_buckets, _ordered):
             nonlocal copied, failed, skipped, _pinned_n, _dprog, _dmprog
+
+            async def _copy_one_clone174(m, dest_tid, fname, key):
+                """v174: ek file apni numberwise jagah par hi jayegi.
+                Fail ho to wahi ruk kar limited retry; aakhir me ghusa
+                kar order kabhi nahi bigdega. Returns (status, gap)."""
+                nonlocal _dprog, _pinned_n
+                _cur_m = m
+                for _try174 in range(1, ORDER_RETRY_ATTEMPTS + 1):
+                    if cancel_event.is_set():
+                        return "cancel", 0
+                    if key in _skipset:
+                        return "skip", 0
+                    await _wait_if_paused(uid, cancel_event)
+                    if _try174 > 1:
+                        _set_activity(
+                            _cstats,
+                            f"🔁 File {m.id} fail, dobara try ho raha hai "
+                            f"({_try174}/{ORDER_RETRY_ATTEMPTS})")
+                        await _update_batch_status(
+                            status_msg, _cstats, force=True,
+                            title="FOLDER COPY", skip_folder=True)
+                        await asyncio.sleep(2)
+                        try:
+                            _fresh174 = await userbot.get_messages(src_chat, m.id)
+                            if _fresh174 and not getattr(_fresh174, "empty", False):
+                                _cur_m = _fresh174
+                        except Exception as _fresh_e174:
+                            print(f"[ORDER-RETRY] clone msg {m.id} fresh fetch fail: {_fresh_e174}", flush=True)
+                    info = _info_from_msg(_cur_m, m.id)
+                    if info is None:
+                        return "skip", 0
+                    try:
+                        if info.get("kind") == "text":
+                            _sent_id = await _clone_send_text(
+                                userbot, dest_peer, dest_tid, info["text"])
+                            if _sent_id:
+                                await _clone_log_copy(_sent_id)
+                                if m.id in _pinned_ids and isinstance(_sent_id, int):
+                                    if await _pin_delivered(userbot, client, dest_id, _sent_id):
+                                        _pinned_n += 1
+                                return "ok", 0
+                            raise RuntimeError("text send fail")
+                        _cstats.done = copied + failed + skipped
+                        _cstats.ok, _cstats.fail, _cstats.skipped = copied, failed, skipped
+                        _cstats.folder = fname
+                        if _try174 == 1:
+                            if _dprog is not None:
+                                try:
+                                    await _dprog.delete()
+                                except Exception:
+                                    pass
+                            _dprog = await _make_dest_card(
+                                dest_tid, f"⏳ File: {info.get('file_name') or m.id}")
+                        elif _dprog is not None:
+                            await safe_edit(
+                                _dprog,
+                                f"🔁 File {m.id} fail, dobara try ho raha hai "
+                                f"({_try174}/{ORDER_RETRY_ATTEMPTS})")
+                        ok = None
+                        _fid = info.get("dl_file_id") or info.get("file_id")
+                        if _fid:
+                            ok = await _raw_send_to_topic(
+                                userbot, dest_peer, dest_tid, info["kind"],
+                                file_id=_fid,
+                                caption=info.get("caption") or "", info=info,
+                                prog_msg=_dprog, stats=_cstats, dm_prog=None)
+                            if ok:
+                                print(f"[CLONE] direct (file_id) copy • ID {m.id}", flush=True)
+                                _set_activity(_cstats, "⚡ Direct copy ho gaya")
+                            else:
+                                print(f"[CLONE] direct fail ID {m.id}, download+upload chalega", flush=True)
+                                _set_activity(_cstats, "📥 Direct nahi hua, download chal raha hai...")
+                        if not ok:
+                            if info.get("kind") == "too_big":
+                                raise RuntimeError("bahut badi file, direct bhi nahi gayi")
+                            fp = await download_file(
+                                userbot, info, _dprog, _cstats, uid, client,
+                                _dmprog, cancel_event=cancel_event)
+                            if not fp:
+                                raise RuntimeError("download fail")
+                            try:
+                                ok = await _raw_send_to_topic(
+                                    userbot, dest_peer, dest_tid, info["kind"],
+                                    file_path=fp,
+                                    caption=info.get("caption") or "", info=info,
+                                    prog_msg=_dprog, stats=_cstats, dm_prog=_dmprog)
+                            finally:
+                                if info.get("tmpdir"):
+                                    shutil.rmtree(info["tmpdir"], ignore_errors=True)
+                            if not ok:
+                                raise RuntimeError("upload fail")
+                        await _clone_log_copy(ok if isinstance(ok, int) else None)
+                        if _dprog is not None:
+                            await safe_edit(_dprog, f"✅ Ho gaya • {info.get('file_name') or m.id}")
+                        _sent_id = ok if isinstance(ok, int) else None
+                        if m.id in _pinned_ids and _sent_id:
+                            if await _pin_delivered(userbot, client, dest_id, _sent_id):
+                                _pinned_n += 1
+                        return "ok", (0.3 if _fid and ok else 1.0)
+                    except Exception as _copy_e174:
+                        if info.get("tmpdir"):
+                            shutil.rmtree(info["tmpdir"], ignore_errors=True)
+                        print(f"[ORDER-RETRY] clone msg {m.id} try {_try174}/{ORDER_RETRY_ATTEMPTS} fail: {_copy_e174}", flush=True)
+                        if _try174 >= ORDER_RETRY_ATTEMPTS:
+                            _set_activity(
+                                _cstats,
+                                f"❌ File {m.id} reh gayi — report me ID milegi, "
+                                "agli file numberwise chalegi")
+                            await _update_batch_status(
+                                status_msg, _cstats, force=True,
+                                title="FOLDER COPY", skip_folder=True)
+                            if _dprog is not None:
+                                await safe_edit(
+                                    _dprog,
+                                    f"❌ File reh gayi • ID `{m.id}`")
+                            return "fail", 1.0
+                return "fail", 1.0
+
             for key in _ordered:
                 msgs = _buckets.get(key, [])
                 if not msgs:
@@ -7841,146 +8583,182 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
                         )
                     except Exception:
                         pass
-                await safe_edit(status_msg, f"📂 **Folder:** `{fname}`\n"
-                                f"Copy ho raha hai... (total ab tak: ✅ {copied} | ❌ {failed})")
-                _folder_msgs = list(msgs)  # v135: window bucket ID-sort se oldest-first hi hai
+                _cstats.folder = fname  # v173
+                _cstats.done = copied + failed + skipped
+                _cstats.ok, _cstats.fail, _cstats.skipped = copied, failed, skipped
+                _set_activity(_cstats, f"📂 Folder '{fname}' copy ho raha hai...")
+                await _update_batch_status(status_msg, _cstats, force=True,
+                                           title="FOLDER COPY", skip_folder=True)  # v173
+                # v174: folder ke andar files pakka numberwise
+                _folder_msgs = sorted(list(msgs), key=lambda _mm: _mm.id)
+                # v173 PUBLIC GROUP FAST FORWARD: source public hai (username
+                # wala group/channel) to folder ki files 50-50 ke hisso me
+                # direct forward hongi — jaise channel me hota hai, download
+                # bilkul nahi. Fail/partial/FloodWait par baaki files neeche
+                # wale direct-first + download raste se jayengi, kaam atkega nahi.
+                _bulk_done173 = set()
+                if _src_public173 and not cancel_event.is_set():
+                    _s173 = get_settings(uid)
+                    _plain173 = not any([
+                        _s173.get("rename_tag"), _s173.get("caption"),
+                        _s173.get("replace_words"), _s173.get("remove_words"),
+                        _s173.get("pdf_wm"), _s173.get("video_wm"),
+                        _s173.get("upload_as_doc")])
+                    _elig173 = sorted(
+                        [m for m in _folder_msgs
+                         if (m.media or m.text)
+                         and not _dedup_seen(_dedup_k, m.id)],
+                        key=lambda _mm: _mm.id)  # v174: numberwise forward
+                    if _plain173 and len(_elig173) > 1:
+                        _fwd_kw173 = {}
+                        if dest_tid and dest_tid != 1:
+                            _fwd_kw173["message_thread_id"] = dest_tid
+                        for _bs in range(0, len(_elig173), 50):
+                            if cancel_event.is_set() or key in _skipset:
+                                break
+                            await _wait_if_paused(uid, cancel_event)
+                            _bchunk = _elig173[_bs:_bs + 50]
+                            _bids = [m.id for m in _bchunk]
+                            try:
+                                try:
+                                    _bsent = await userbot.forward_messages(
+                                        dest_id, src_chat, _bids,
+                                        drop_author=True, **_fwd_kw173)
+                                except FloodWait as _bfw:
+                                    _gap_flood(uid)
+                                    _set_activity(_cstats, f"⏳ FloodWait {_bfw.value}s — folder '{fname}' ruka hai")
+                                    await _update_batch_status(
+                                        status_msg, _cstats, force=True,
+                                        title="FOLDER COPY", skip_folder=True)
+                                    if not await _flood_sleep(_bfw.value, cancel_event, stats=_cstats):
+                                        raise
+                                    _bsent = await userbot.forward_messages(
+                                        dest_id, src_chat, _bids,
+                                        drop_author=True, **_fwd_kw173)
+                            except Exception as _be:
+                                print(f"[CLONE] v173 public fast forward fail folder '{fname}': {_be} — ek-ek wala rasta chalega", flush=True)
+                                break
+                            _bsent_list = _bsent if isinstance(_bsent, list) else [_bsent]
+                            if len(_bsent_list) < len(_bids):
+                                # v174 ORDER FIX: aadha forward dest me
+                                # chhod kar bachi file baad me mat ghusao.
+                                # Aadhe message hatao, phir neeche wahi
+                                # folder ek-ek numberwise chalega. Delete
+                                # na ho to pakke pehchane source ID dedup
+                                # mark karo taaki duplicate na aaye.
+                                print(f"[CLONE] v174 fast forward aadha ({len(_bsent_list)}/{len(_bids)}) folder '{fname}' — order ke liye ek-ek jayega", flush=True)
+                                _set_activity(_cstats, f"🔁 Folder '{fname}' aadha forward hua, numberwise ek-ek try ho raha hai...")
+                                await _update_batch_status(
+                                    status_msg, _cstats, force=True,
+                                    title="FOLDER COPY", skip_folder=True)
+                                _partial_ids174 = [getattr(_x, "id", None)
+                                                   for _x in _bsent_list
+                                                   if isinstance(getattr(_x, "id", None), int)]
+                                _partial_deleted174 = False
+                                if _partial_ids174:
+                                    try:
+                                        await userbot.delete_messages(
+                                            dest_id, _partial_ids174)
+                                        _partial_deleted174 = True
+                                    except Exception as _del_e174:
+                                        print(f"[CLONE] aadhe message delete fail: {_del_e174}", flush=True)
+                                if not _partial_deleted174:
+                                    # v175: file pehchan se mark karo,
+                                    # ek-ek raste par duplicate na aaye
+                                    _identified175 = _forwarded_source_ids(
+                                        _bsent_list, _bchunk)
+                                    for _src_id174 in _identified175:
+                                        if _src_id174 in _bids and _src_id174 not in _bulk_done173:
+                                            _dedup_mark(_dedup_k, _src_id174)
+                                            _bulk_done173.add(_src_id174)
+                                            copied += 1
+                                break
+                            for _bm in _bchunk:
+                                _dedup_mark(_dedup_k, _bm.id)
+                                _bulk_done173.add(_bm.id)
+                            copied += len(_bchunk)
+                            _set_activity(_cstats, f"⚡ Public fast forward — folder '{fname}' se {len(_bchunk)} file gayi")
+                            _cstats.done = copied + failed + skipped
+                            _cstats.ok, _cstats.fail, _cstats.skipped = copied, failed, skipped
+                            await _update_batch_status(
+                                status_msg, _cstats, force=True,
+                                title="FOLDER COPY", skip_folder=True)
+                            # log-group copy bhi bulk me (ek-ek copy slow tha)
+                            _bsent_ids = [getattr(x, "id", None) for x in _bsent_list]
+                            if LOG_GROUP_ID:
+                                _log_ids173 = [x for x in _bsent_ids
+                                               if isinstance(x, int) and x > 0]
+                                if _log_ids173:
+                                    try:
+                                        _lkw173 = ({"message_thread_id": _log_topic}
+                                                   if _log_topic else {})
+                                        try:
+                                            await client.forward_messages(
+                                                LOG_GROUP_ID, dest_id, _log_ids173,
+                                                drop_author=True, **_lkw173)
+                                        except Exception:
+                                            if not _lkw173:
+                                                raise
+                                            await client.forward_messages(
+                                                LOG_GROUP_ID, dest_id, _log_ids173,
+                                                drop_author=True)
+                                    except Exception as _le173:
+                                        print(f"[CLONE] v173 log bulk copy fail: {_le173}", flush=True)
+                            for _srcm, _dstid in zip(_bchunk, _bsent_ids):
+                                if _srcm.id in _pinned_ids and isinstance(_dstid, int):
+                                    if await _pin_delivered(userbot, client, dest_id, _dstid):
+                                        _pinned_n += 1
+                            _gap_ok(uid)
+                            if _bs + 50 < len(_elig173):
+                                await asyncio.sleep(PUBLIC_GAP + _gap_extra(uid))
                 for _fi, m in enumerate(_folder_msgs, 1):
                     if cancel_event.is_set():
                         break
-                    await _wait_if_paused(uid, cancel_event)  # v142 /pause
-                    if _gap_extra(uid):  # v144: clone me bhi smart gap
-                        await asyncio.sleep(min(_gap_extra(uid), 3.0))
+                    # v176: khali/ho-chuki file par pause/gap ka wait nahi —
+                    # pehle verify, turant skip, phir asli file par gap lagega
                     if key in _skipset:
                         # v136: user ne ye folder skip kar diya — is
                         # folder ke bache hue messages skipped gino
                         # aur agle folder par jao.
                         skipped += (len(_folder_msgs) - _fi + 1)
                         break
-                    if not m.media and not m.text:
+                    if m.id in _bulk_done173:  # v173: fast forward se ja chuki
+                        continue
+                    if _is_empty_msg176(m):  # v176: khali/service turant skip
                         skipped += 1
+                        _cstats.skipped = skipped
+                        _set_activity(
+                            _cstats,
+                            f"⏭️ Khali ID skip ho rahe hain (kul skip {skipped})")
                         continue
                     # v139: pehle se copy hua ID dobara mat copy karo
                     if _dedup_seen(_dedup_k, m.id):
                         skipped += 1
                         continue
-                    info = _info_from_msg(m, m.id)
-                    if info is None:
-                        skipped += 1
-                        continue
-                    if info.get("kind") == "text":
-                        _sent_id = await _clone_send_text(userbot, dest_peer, dest_tid, info["text"])
-                        if _sent_id:
-                            await _clone_log_copy(_sent_id)  # v167
-                            copied += 1
-                            _dedup_mark(_dedup_k, m.id)  # v139
-                            if m.id in _pinned_ids and isinstance(_sent_id, int):
-                                if await _pin_delivered(userbot, client, dest_id, _sent_id):
-                                    _pinned_n += 1
-                        else:
-                            failed += 1
-                            _failed_ids.append(m.id)  # v143
-                        continue
-                    # v138: per-file status ab bot ke DM (status_msg) par
-                    # NAHI jayega — sirf destination folder ke card par
-                    # chalega. DM me sirf folder/pipeline summary rahega.
-                    _cstats.done = copied + failed + skipped
-                    _cstats.ok = copied
-                    _cstats.fail = failed
-                    if _dprog is not None:
-                        try:
-                            await _dprog.delete()
-                        except Exception:
-                            pass
-                    _dprog = None
-                    # v138: dest folder ka progress card — fallback chain
-                    # ke saath pakke se banao (pehle sirf reply-wala try
-                    # tha; wo fail ho to card banta hi nahi tha, isiliye
-                    # folder me status bar dikhta hi nahi tha).
-                    # v169: live uploading card folder YA channel dono
-                    # me dikhega (v149 wala channel-band hata diya).
-                    _dprog = await _make_dest_card(
-                        dest_tid, f"⏳ File: {info.get('file_name') or m.id}")
-                    # v138 DIRECT PEHLE: file_id se server-side send —
-                    # na download, na upload, turant copy. Fail ho
-                    # (protected/restricted source ya reference expire)
-                    # to neeche purana download+upload rasta apne aap.
-                    ok = None
-                    _fid = info.get("dl_file_id") or info.get("file_id")
-                    if _fid:
-                        ok = await _raw_send_to_topic(
-                            userbot, dest_peer, dest_tid, info["kind"],
-                            file_id=_fid,
-                            caption=info.get("caption") or "", info=info,
-                            prog_msg=_dprog, stats=_cstats, dm_prog=None)
-                        if ok:
-                            print(f"[CLONE] direct (file_id) copy • ID {m.id}", flush=True)
-                            _set_activity(_cstats, "⚡ Direct copy ho gaya")
-                        else:
-                            print(f"[CLONE] direct fail ID {m.id}, download+upload chalega", flush=True)
-                            _set_activity(_cstats, "📥 Direct nahi hua, download chal raha hai...")
-                    if not ok:
-                        if info.get("kind") == "too_big":
-                            failed += 1
-                            _failed_ids.append(m.id)  # v143
-                            if _dprog is not None:
-                                try:
-                                    await safe_edit(_dprog, f"❌ Bahut badi file, direct bhi nahi gayi • ID `{m.id}`")
-                                except Exception:
-                                    pass
-                            continue
-                        fp = await download_file(userbot, info, _dprog, _cstats, uid, client, _dmprog, cancel_event=cancel_event)  # v172
-                        if not fp:
-                            failed += 1
-                            _failed_ids.append(m.id)  # v143
-                            if _dprog is not None:
-                                try:
-                                    await safe_edit(_dprog, f"❌ Download fail • ID `{m.id}`")
-                                except Exception:
-                                    pass
-                            if _dmprog is not None:
-                                try:
-                                    await safe_edit(_dmprog, f"❌ Download fail • ID `{m.id}`")
-                                except Exception:
-                                    pass
-                            if info.get("tmpdir"):
-                                shutil.rmtree(info["tmpdir"], ignore_errors=True)
-                            continue
-                        ok = await _raw_send_to_topic(
-                            userbot, dest_peer, dest_tid, info["kind"], file_path=fp,
-                            caption=info.get("caption") or "", info=info,
-                            prog_msg=_dprog, stats=_cstats, dm_prog=_dmprog)
-                        if info.get("tmpdir"):
-                            shutil.rmtree(info["tmpdir"], ignore_errors=True)
-                    if ok:
-                        await _clone_log_copy(
-                            ok if isinstance(ok, int) else None)  # v167
+                    await _wait_if_paused(uid, cancel_event)  # v142 /pause
+                    if _gap_extra(uid):  # v144: clone me bhi smart gap
+                        await asyncio.sleep(min(_gap_extra(uid), 3.0))
+                    # v174: fail par wahi file wahi jagah retry hogi;
+                    # agli file tabhi chalegi jab ye ho jaye ya limited
+                    # retry ke baad reh gayi ghoshit ho jaye.
+                    _status174, _gap174 = await _copy_one_clone174(
+                        m, dest_tid, fname, key)
+                    if _status174 == "cancel":
+                        break
+                    if _status174 == "ok":
                         copied += 1
-                        _dedup_mark(_dedup_k, m.id)  # v139
-                        if _dprog is not None:
-                            try:
-                                await safe_edit(_dprog, f"✅ Ho gaya • {info.get('file_name') or m.id}")
-                            except Exception:
-                                pass
-                        # v95 PIN-COPY: source me pinned tha to naye group me bhi pin karo.
-                        _sent_id = ok if isinstance(ok, int) else None
-                        if m.id in _pinned_ids and _sent_id:
-                            if await _pin_delivered(userbot, client, dest_id, _sent_id):
-                                _pinned_n += 1
+                        _dedup_mark(_dedup_k, m.id)
+                    elif _status174 == "skip":
+                        skipped += 1
                     else:
                         failed += 1
-                        _failed_ids.append(m.id)  # v143
-                        if _dprog is not None:
-                            try:
-                                await safe_edit(_dprog, f"❌ Upload fail • ID `{m.id}`")
-                            except Exception:
-                                pass
-                        if _dmprog is not None:
-                            try:
-                                await safe_edit(_dmprog, f"❌ Upload fail • ID `{m.id}`")
-                            except Exception:
-                                pass
-                    # v105 SPEED: gap 2s -> 1s (FloodWait retry pehle se hai — backstop waisa hi)
-                    await asyncio.sleep(1)
+                        if m.id not in _failed_ids:
+                            _failed_ids.append(m.id)
+                    # v173 SMART GAP: direct copy gayi ho to sirf 0.3s,
+                    # download+upload wali par 1s — FloodWait aaya ho to
+                    # smart gap extra jud jayega, bot fasega nahi.
+                    if _gap174:  # v174
+                        await asyncio.sleep(_gap174 + _gap_extra(uid))
                 if cancel_event.is_set():
                     break
         # v135 PIPELINE LOOP: window lao -> bucket karo -> copy karo,
@@ -8013,13 +8791,24 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
             # STEP 1: scan — folder-wise ID buckets (sirf IDs, halka)
             _buckets_ids = {}
             _meta = {}
-            _prio = bool(get_settings(uid).get("priority_mode"))
+            # v174 ORDER FIX: purana priority mode folder/file order
+            # badal deta tha. User ka order hai systematic numberwise,
+            # isliye saved setting ho tab bhi priority reorder band.
+            _prio = False
             _scan_seen = 0
+            _scan_edit_t176 = 0.0  # v176: scan card edit throttle
             _ws = _lo
             while _ws <= _hi and not cancel_event.is_set():
                 _wmsgs = await _fetch_window(_ws)
+                # v176: hisse me aayi khali ID ek saath gin kar skip
+                _empty_scan176 = 0
+                if not only_topic:
+                    _empty_scan176 = max(
+                        0, min(_ws + 99, _hi) - _ws + 1 - len(_wmsgs))
                 for _m in _wmsgs:
-                    if not _m or getattr(_m, "empty", False):
+                    if _is_empty_msg176(_m):
+                        if not only_topic:
+                            _empty_scan176 += 1
                         continue
                     _tid = _clone_topic_key(_m)
                     if only_topic:
@@ -8027,16 +8816,22 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
                             _tid, "General" if _tid == 1 else "")
                         if _tname.lower() != only_topic.lower():
                             continue
-                    if not _m.media and not _m.text:
-                        continue
                     _buckets_ids.setdefault(_tid, []).append(_m.id)
                     if _prio:
                         _meta[_m.id] = _export_meta(_m)
                     _scan_seen += 1
-                await safe_edit(status_msg,
-                    f"🔍 **Folders scan ho rahe hain...**\n"
-                    f"Read: `{min(_ws + 99, _hi)}` / `{_hi}` IDs | "
-                    f"Files mile: `{_scan_seen}`")
+                if _empty_scan176:  # v176
+                    skipped += _empty_scan176
+                    _cstats.skipped = skipped
+                    _set_activity(
+                        _cstats,
+                        f"⏭️ Khali ID skip ho rahe hain (kul skip {skipped})")
+                if time.time() - _scan_edit_t176 > 5 or _ws + 100 > _hi:
+                    _scan_edit_t176 = time.time()
+                    await safe_edit(status_msg,
+                        f"🔍 **Folders scan ho rahe hain...**\n"
+                        f"Read: `{min(_ws + 99, _hi)}` / `{_hi}` IDs | "
+                        f"Files mile: `{_scan_seen}` | ⏭️ Skip: `{skipped}`")
                 _ws += 100
             _order = [1] + [tid for tid, _ in (topics or []) if tid != 1]
             for _k in _buckets_ids:
@@ -8142,9 +8937,7 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
                 "Koi folder skip karna ho to neeche wala button dabao — "
                 "jo folder abhi chal raha hoga wo skip hokar agla folder shuru ho jayega.",
                 parse_mode=enums.ParseMode.MARKDOWN,
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("⏭️ Skip current folder", callback_data="skipfolder")],
-                ]),
+                reply_markup=_control_kb(uid, skip_folder=True),  # v173
             )
         except Exception:
             _ctrl_msg = None
@@ -8157,6 +8950,7 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
             _wstart = _lo
             _fetch_task = asyncio.create_task(_fetch_window(_wstart))
         _seen = 0
+        _pipe_edit_t176 = 0.0  # v176: pipeline card edit throttle
         while _wstart <= _hi:
             if cancel_event.is_set():
                 _fetch_task.cancel()
@@ -8169,9 +8963,17 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
             if _next <= _hi:
                 _fetch_task = asyncio.create_task(_fetch_window(_next))
             _wb = {}
+            # v176: window (100 ID) me khali/deleted/service ek saath
+            # gin kar skip — per-ID koi wait/retry nahi, card par dikhega
+            _empty_win176 = 0
+            if not only_topic:
+                _empty_win176 = max(
+                    0, min(_wstart + 99, _hi) - _wstart + 1 - len(_wmsgs))
             for _m in _wmsgs:
-                if not _m or getattr(_m, "empty", False):
-                    continue  # deleted ID — skipped hai, failed nahi
+                if _is_empty_msg176(_m):
+                    if not only_topic:
+                        _empty_win176 += 1
+                    continue  # deleted/khali ID — skipped hai, failed nahi
                 if only_topic:
                     _tid = _clone_topic_key(_m)
                     _tname = topic_titles.get(_tid, "General" if _tid == 1 else "")
@@ -8179,6 +8981,14 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
                         continue
                 _wb.setdefault(_clone_topic_key(_m), []).append(_m)
                 _seen += 1
+            if _empty_win176:  # v176
+                skipped += _empty_win176
+                _cstats.skipped = skipped
+                _cstats.done = copied + failed + skipped
+                _set_activity(
+                    _cstats,
+                    f"⏭️ Khali ID skip ho rahe hain ({_empty_win176} khali, "
+                    f"kul skip {skipped})")
             for _k in _wb:
                 _wb[_k].sort(key=lambda _mm: _mm.id)
             _word = [1] + [tid for tid, _ in (topics or []) if tid != 1]
@@ -8187,11 +8997,15 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
                     _word.append(_k)
             if _wb:
                 await _copy_buckets(_wb, _word)
-            await safe_edit(status_msg,
-                f"⚡ **Pipeline chal raha hai...**\n"
-                f"Read: `{min(_wstart + 99, _hi)}` / `{_hi}` IDs | Mile: `{_seen}`\n"
-                f"✅ Copied: `{copied}` | ❌ Failed: `{failed}` | ⏭️ Skipped: `{skipped}`")
+            # v176: khali hisso par har window edit ka timepass nahi
+            if time.time() - _pipe_edit_t176 > 5 or _next > _hi:
+                _pipe_edit_t176 = time.time()
+                await safe_edit(status_msg,
+                    f"⚡ **Pipeline chal raha hai...**\n"
+                    f"Read: `{min(_wstart + 99, _hi)}` / `{_hi}` IDs | Mile: `{_seen}`\n"
+                    f"✅ Copied: `{copied}` | ❌ Failed: `{failed}` | ⏭️ Skipped: `{skipped}`")
             _wstart = _next
+        _clone_clear_resume(uid)  # v173: normal khatam — auto-resume nahi
         if _lost:
             _lost_txt = ", ".join(f"`{a}-{b}`" for a, b in _lost)
             await message_reply(status_msg,
@@ -8229,10 +9043,33 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
             done_text += f"\n📂 Folder headers pin hue: `{_hdr_state['n']}`"
         if invite:
             done_text += f"\n🔗 Invite: {invite}"
+        # v173: completion report me total time bhi
+        done_text += (f"\n⌛ Total time: "
+                      f"`{time_formatter(int(time.time() - _clone_start173) * 1000)}`")
+        if _failed_ids:  # v174: reh gayi files report me saaf, numberwise
+            _failed_sorted174 = sorted({int(x) for x in _failed_ids})
+            _shown174 = ", ".join(str(x) for x in _failed_sorted174[:20])
+            if len(_failed_sorted174) > 20:
+                _shown174 += f" ... (+{len(_failed_sorted174) - 20} aur, poori list neeche)"
+            done_text += f"\n❌ Reh gayi file IDs: `{_shown174}`"
         if cancel_event.is_set():
             done_text = "🛑 **Clone stopped.**\n" + done_text
-        await finish_status(status_msg, done_text)
-        await _send_failed_list(client, uid, _failed_ids, src_chat)  # v143/v144
+        _done_rows173 = [[InlineKeyboardButton("🚀 Naya Copy Shuru Karo",
+                                               callback_data="home_start_batch")]]
+        if failed:
+            _done_rows173.insert(0, [InlineKeyboardButton(
+                "🔁 Failed Retry Karo", callback_data="ctrl_failed_retry")])
+        if not await safe_edit(status_msg, done_text,
+                               reply_markup=InlineKeyboardMarkup(_done_rows173)):
+            await message_reply(status_msg, done_text)  # v173
+        await _send_failed_list(
+            client, uid, _failed_ids, src_chat,
+            retry_ctx={"kind": "clone",  # v173
+                       "dest_override": (None if dest_channel else dest_id),
+                       "dest_channel": dest_channel,
+                       "only_topic": only_topic,
+                       "range_start": range_start,
+                       "range_end": range_end})  # v143/v144/v173
     finally:
         _dedup_flush()  # v139
         CLONE_ACTIVE.pop(uid, None)
@@ -8427,8 +9264,9 @@ def _welcome_text(uid, name=None):
     dest = f"`{_dest_id}`" if _dest_id else "Personal Chat"
     dest_id = f"`{_dest_id}`" if _dest_id else "Not Set"
     return (
+        "\n".join(_rg_header()) + "\n"  # v175: Royal Gold welcome
+        + _RG_DIV + "\n"
         "🔥 𝐔𝐋𝐓𝐑𝐀 𝐇𝐈𝐆𝐇-𝐒𝐏𝐄𝐄𝐃 𝐑𝐄𝐒𝐓𝐑𝐈𝐂𝐓𝐄𝐃 𝐂𝐎𝐍𝐓𝐄𝐍𝐓 𝐄𝐗𝐓𝐑𝐀𝐂𝐓𝐎𝐑 🔥\n"
-        "══════════════════════════════\n"
         f"{plan}\n\n"
         "⚡ Bina kisi restriction ke kisi bhi Private/Public Channel ki files download aur forward karein!\n"
         "🚀 Lightning-Fast Speed | Zero Master Bot Load | 100% Secure Sessions\n\n"
@@ -8437,7 +9275,9 @@ def _welcome_text(uid, name=None):
         f"🌋 Destination: {dest}\n"
         f"🆔 Destination ID: {dest_id}\n"
         f"💾 RAM Allocation Buffer: Turbo Mode ({MULTI_PARTS} parts/file)\n\n"
-        "📌 Apna operation niche diye gaye buttons se shuru karein:"
+        "📌 Apna operation niche diye gaye buttons se shuru karein:\n"
+        + _RG_DIV + "\n"
+        f"👑 {_rg('Powered by VILLAN')}"  # v175
     )
 
 
@@ -8449,6 +9289,9 @@ def _welcome_kb():
         [InlineKeyboardButton("🚀 𝐒𝐭𝐚𝐫𝐭 𝐅𝐨𝐫𝐰𝐚𝐫𝐝𝐢𝐧𝐠 𝐍𝐨𝐰", callback_data="home_start_batch")],
         [InlineKeyboardButton("👑 𝐁𝐮𝐲 𝐕𝐈𝐏 𝐏𝐫𝐞𝐦𝐢𝐮𝐦 𝐏𝐥𝐚𝐧", callback_data="home_buy_vip"),
          InlineKeyboardButton("❓ Help & Guide", callback_data="home_commands")],
+        [InlineKeyboardButton("📊 Status", callback_data="ctrl_status"),  # v173
+         InlineKeyboardButton("▶️ Resume", callback_data="resume_batch"),
+         InlineKeyboardButton("🔁 Failed Retry", callback_data="ctrl_failed_retry")],
         [InlineKeyboardButton("🆘 Any Help", callback_data="home_any_help")],
         [InlineKeyboardButton("🔄 Full Account Reset", callback_data="home_reset"),
          InlineKeyboardButton("🚪 Logout", callback_data="home_logout")],
@@ -9762,7 +10605,8 @@ async def settings_callbacks(client, query):
             await query.message.edit_text(
                 f"⏭️ **Folder skip:** `{_cur[1]}`\n"
                 "Agla folder shuru hote hi control yahin wapas aa jayega.",
-                parse_mode=enums.ParseMode.MARKDOWN)
+                parse_mode=enums.ParseMode.MARKDOWN,
+                reply_markup=_control_kb(uid, skip_folder=True))  # v173
         except Exception:
             pass
         return
@@ -9792,6 +10636,78 @@ async def settings_callbacks(client, query):
         except Exception:
             pass
         await _handle_resume(client, uid, query.message)
+        return
+    if data.startswith("ctrl_"):  # v173: card ke control button
+        if not _is_allowed(uid):
+            try:
+                await query.answer("⛔ Permission nahi hai.", show_alert=True)
+            except Exception:
+                pass
+            return
+        _paused_load()
+        if data == "ctrl_pause":
+            PAUSED_USERS.add(uid)
+            _paused_save()
+            try:
+                await query.answer("⏸️ Pause ho gaya — chal rahi file ke baad rukega.")
+                await query.message.edit_reply_markup(
+                    _control_kb(uid, skip_folder=uid in CLONE_ACTIVE))
+            except Exception:
+                pass
+        elif data == "ctrl_unpause":
+            PAUSED_USERS.discard(uid)
+            _paused_save()
+            try:
+                await query.answer("▶️ Resume — kaam wahi se aage badhega.")
+                await query.message.edit_reply_markup(
+                    _control_kb(uid, skip_folder=uid in CLONE_ACTIVE))
+            except Exception:
+                pass
+        elif data == "ctrl_cancel":
+            _hit173 = False
+            for _evd in (ACTIVE_BATCHES, CLONE_ACTIVE):
+                _ev173 = _evd.get(uid)
+                if _ev173 is not None:
+                    _ev173.set()
+                    _hit173 = True
+            _bt173 = BATCH_TASKS.get(uid)
+            if _bt173 is not None and not _bt173.done():
+                _bt173.cancel()
+                _hit173 = True
+            try:
+                await query.answer("🛑 Cancel ho gaya." if _hit173
+                                   else "Abhi koi kaam nahi chal raha.",
+                                   show_alert=not _hit173)
+            except Exception:
+                pass
+        elif data == "ctrl_status":
+            _st173 = LIVE_STATS.get(uid)
+            try:
+                await query.answer()
+            except Exception:
+                pass
+            if _st173 is not None and (uid in ACTIVE_BATCHES or uid in CLONE_ACTIVE):
+                await client.send_message(
+                    uid, _status_card_text(_st173),
+                    parse_mode=enums.ParseMode.MARKDOWN,
+                    reply_markup=_control_kb(uid, skip_folder=uid in CLONE_ACTIVE))
+            else:
+                _entry173 = _batch_get_progress(uid)
+                if _entry173 and int(_entry173.get("last_done_id", 0)) < int(_entry173.get("end_id", 0)):
+                    await client.send_message(
+                        uid, "⏸️ **Ek batch ruka hua hai** — Resume dabao to wahi se chalega.",
+                        reply_markup=InlineKeyboardMarkup([[
+                            InlineKeyboardButton("▶️ Resume Batch", callback_data="resume_batch")]]))
+                else:
+                    await client.send_message(
+                        uid, "📊 Abhi koi kaam nahi chal raha.\n"
+                             "Copy shuru karne ke liye /start dabao.")
+        elif data == "ctrl_failed_retry":
+            try:
+                await query.answer("🔁 Failed Retry shuru ho raha hai...")
+            except Exception:
+                pass
+            asyncio.create_task(_run_failed_retry(client, uid))
         return
     if data == "setchannel_private":
         # v102: destination = apna private chat (settings chat_id clear).
@@ -11436,6 +12352,8 @@ async def main():
 
     # v54: har deploy par sab users ko update message (background me,
     # taaki bot ke start hone me der na lage; chal raha batch nahi rukta)
+    print("👉 V175: ROYAL GOLD PREMIUM CARD (gold downloading bar, hara uploading bar) + V174 NUMBERWISE ORDER + V173 BUTTONS/LIVE CARD/PUBLIC FAST/AUTO-RESUME", flush=True)  # v175
+    asyncio.create_task(_auto_resume_pending(app))  # v173
     asyncio.create_task(_broadcast_update())
 
     await idle()
