@@ -602,7 +602,7 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # (3) login/premium change par backup upload ka wait hoga;
 # (4) backup file search se milegi (busy group me history 100 se
 # bahar ja sakti thi). Baaki sab v167 jaisa.
-VERSION = "v170"
+VERSION = "v172"  # v172: audit bug fixes
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
 # nahi aana chahiye, jaise v51 se pehle tha. v90 ne pehli file ka prefetch
 # download silent kiya tha, par prefetch fail hone par upload_one ka
@@ -626,26 +626,63 @@ VERSION = "v170"
 # v88 bhi isi chain se bana hai. Farak sirf version aur ye note hai.
 
 # --- CONFIGURATION (Koyeb Environment Variables) ---
-API_ID = int(os.environ.get("API_ID", "0"))
+# v171: .env file se env load (panel hosting ke liye)
+try:
+    with open(".env") as _f:
+        for _line in _f:
+            _line = _line.strip()
+            if _line and not _line.startswith("#") and "=" in _line:
+                _k, _v = _line.split("=", 1)
+                os.environ.setdefault(_k.strip(), _v.strip())
+except FileNotFoundError:
+    pass
+
+# v172: galat env value par saaf message ke saath ruko, space strip karo
+def _env_int(name, default):
+    raw = os.environ.get(name)
+    if raw is None or str(raw).strip() == "":
+        return int(default)
+    try:
+        return int(str(raw).strip())
+    except ValueError:
+        print(f"❌ START NAHI HOGA — env {name} ki value galat hai: {raw!r} "
+              "(sirf number hona chahiye). Sahi karke redeploy karo.", flush=True)
+        raise SystemExit(1)
+
+
+def _env_float(name, default):
+    raw = os.environ.get(name)
+    if raw is None or str(raw).strip() == "":
+        return float(default)
+    try:
+        return float(str(raw).strip())
+    except ValueError:
+        print(f"❌ START NAHI HOGA — env {name} ki value galat hai: {raw!r} "
+              "(sirf number hona chahiye). Sahi karke redeploy karo.", flush=True)
+        raise SystemExit(1)
+
+
+API_ID = _env_int("API_ID", 0)
 API_HASH = os.environ.get("API_HASH", "").strip()
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 SESSION_STRING = os.environ.get("SESSION_STRING", "").strip()
-PORT = int(os.environ.get("PORT", 8000))
+PORT = _env_int("PORT", 8000)  # v172
 
 # (Sequential mode me istemal nahi hota; rakha hai taaki purana env var tootey nahi)
-PARALLEL_TASKS = max(1, int(os.environ.get("PARALLEL_TASKS", "3")))
+PARALLEL_TASKS = max(1, _env_int("PARALLEL_TASKS", 3))  # v172
+_TASK_SEM = asyncio.Semaphore(PARALLEL_TASKS)  # v172: ek saath batch/clone limit
 # Progress card kitne second me update ho (v139: 1 -> 3 — har second
 # edit se Telegram edit-FloodWait lagta tha aur card atak jata tha.
 # Animation thoda slow chalega, par card zinda rahega. Env se badal
 # sakte ho: PROGRESS_EVERY=1 purana behaviour dega.)
-PROGRESS_EVERY = float(os.environ.get("PROGRESS_EVERY", "1"))  # v165: atak-atak band
+PROGRESS_EVERY = _env_float("PROGRESS_EVERY", 1)  # v172  # v165: atak-atak band
 # v115: animation tick — har ASLI progress edit par +1. Frame isi se
 # chalta hai (time se nahi), isliye typewriter/blink hamesha aage badhta
 # hai, kabhi skip ya ulta nahi.
 _ANIM_TICK = [0]
 # /login command sirf is Telegram user ID ke liye (0 = sab ke liye khula).
 # Apni ID @userinfobot se le sakte ho. Bot public hai to set karna behtar hai.
-OWNER_ID = int(os.environ.get("OWNER_ID", "0"))
+OWNER_ID = _env_int("OWNER_ID", 0)  # v172
 # Owner ka username (contact/buy ke liye dikhega)
 OWNER_USERNAME = os.environ.get("OWNER_USERNAME", "@THE_OG_VILLAN").strip()
 # Per-user sessions, allowlist aur paid subscriptions ki files
@@ -660,11 +697,17 @@ SUBS_FILE = os.environ.get("SUBS_FILE", os.path.join(DATA_DIR, "subscriptions.js
 # Log group: har user ke naam ka folder (forum topic) yahi banega,
 # aur nikali hui files yahan bhi jayengi (personal ke saath-saath)
 def _log_group_id_from_env(_v):
-    # v169: purane bot jaisa default wapas — env na ho to log-group copy
-    # ON rahegi. Env set ho to wahi chalega; env me explicit 0 = OFF.
+    # v172: hardcoded log group hata diya — env na ho to log copy BAND.
+    # (Pehle default ID par har file copy hoti thi; repo koi aur deploy
+    # kare to uske users ki files bhi wahi jati — privacy dikkat thi.)
     if _v is None or str(_v).strip() == "":
-        return -1004328020590
-    return int(_v) or None
+        return None
+    try:
+        return int(str(_v).strip()) or None
+    except ValueError:
+        print(f"❌ START NAHI HOGA — env LOG_GROUP_ID ki value galat hai: {_v!r} "
+              "(sirf number hona chahiye).", flush=True)
+        raise SystemExit(1)
 
 
 LOG_GROUP_ID = _log_group_id_from_env(os.environ.get("LOG_GROUP_ID"))
@@ -693,18 +736,18 @@ BATCH_LIMIT = 5000
 # v40 SPEED: file delivery pacing. Fast path (file_id/copy, instant) ke baad
 # chhota gap, slow path (download+upload) ke baad bada gap. Dono env se
 # badal sakte hain. Bada gap = zyada safety, chhota = zyada speed.
-FAST_GAP = float(os.environ.get("FAST_GAP", "2"))
-SLOW_GAP = float(os.environ.get("SLOW_GAP", "3"))
+FAST_GAP = _env_float("FAST_GAP", 2)  # v172
+SLOW_GAP = _env_float("SLOW_GAP", 3)  # v172
 # v50 PRIVATE GAP: sirf private channel batch me 10s countdown gap.
 # Public (/public) par ye nahi lagta, wahan FAST/SLOW hi rehta hai.
-PRIVATE_GAP = float(os.environ.get("PRIVATE_GAP", "4"))  # v152: 10->4, smart gap FloodWait sambhal lega
+PRIVATE_GAP = _env_float("PRIVATE_GAP", 4)  # v172  # v152: 10->4, smart gap FloodWait sambhal lega
 # v140: public direct (instant) copy ke beech ka gap. Pehle FAST_GAP
 # (2s) lagta tha, isliye instant copy bhi slow lagti thi.
-PUBLIC_GAP = float(os.environ.get("PUBLIC_GAP", "0.5"))
+PUBLIC_GAP = _env_float("PUBLIC_GAP", 0.5)  # v172
 # v40 SPEED: metadata ek hi get_messages call me itne messages ka aata hai
 # (pehle har message ke liye alag call thi — 100 files par 100 requests).
 # Max 200 (Telegram limit).
-FETCH_CHUNK = max(1, min(200, int(os.environ.get("FETCH_CHUNK", "100"))))
+FETCH_CHUNK = max(1, min(200, _env_int("FETCH_CHUNK", 100)))  # v172
 
 # --- BACKUP: redeploy par data bachao (FREE tareeka, Koyeb Eco par bhi) ---
 # Koyeb Volume sirf paid Standard instance par lagta hai. Agar tum free Eco
@@ -732,6 +775,8 @@ _BACKUP_MSG_IDS = {}  # filename -> aakhri backup message id (delete-and-replace
 _BACKUP_BLOCKED = set()
 _RESTORE_PENDING = [False]
 _BACKUP_LOCK = [None]
+_BACKUP_PENDING = {}  # v172: fname -> chal raha debounce task
+_BACKUP_DIRTY = set()  # v172: debounce ke dauraan phir save hua fname
 
 
 def _backup_caption(fname):
@@ -854,6 +899,39 @@ async def _save_and_backup(path, data):
     backup upload ka WAIT karo — redeploy turant aa jaye to bhi data
     backup group me pahunch chuka hoga. True = backup bhi ho gaya."""
     _save_json(path, data, backup=False)
+    fname = os.path.basename(path)
+    if not BACKUP_CHAT_ID or fname not in _BACKUP_KNOWN:
+        return False
+    try:
+        return await asyncio.wait_for(_backup_upload(fname, path), timeout=60)
+    except Exception as e:
+        print(f"backup upload {fname} wait fail: {e}", flush=True)
+        return False
+
+
+def _schedule_backup(fname, path):
+    """v172: backup upload coalesce karo — bade batch me har save par
+    backup group par task ki bheed nahi lagegi."""
+    if fname in _BACKUP_PENDING:
+        _BACKUP_DIRTY.add(fname)
+        return
+
+    async def _debounced():
+        try:
+            while True:
+                await asyncio.sleep(2)
+                _BACKUP_DIRTY.discard(fname)
+                await _backup_upload(fname, path)
+                if fname not in _BACKUP_DIRTY:
+                    break
+        finally:
+            _BACKUP_PENDING.pop(fname, None)
+
+    _BACKUP_PENDING[fname] = asyncio.get_event_loop().create_task(_debounced())
+
+
+async def _backup_now(path):
+    """v172: critical save ke baad backup upload ka wait karo."""
     fname = os.path.basename(path)
     if not BACKUP_CHAT_ID or fname not in _BACKUP_KNOWN:
         return False
@@ -1329,6 +1407,27 @@ def _gap_ok(uid):
         _ADAPTIVE_GAPS[uid] = max(0.0, _gap_extra(uid) * 0.9 - 0.05)
 
 
+async def _flood_sleep(seconds, cancel_event=None, cap=300):
+    """v172: FloodWait wait cap ke saath. Cap se bada wait ho to False
+    (caller file fail/skip gin kar aage badhega, batch ghanton nahi atkega).
+    Cancel event set ho to beech me ruk jayega."""
+    try:
+        seconds = int(seconds)
+    except Exception:
+        seconds = 60
+    if seconds > cap:
+        print(f"[FLOOD] wait {seconds}s cap {cap}s se bada — wait nahi karenge", flush=True)
+        return False
+    _left = seconds + 1
+    while _left > 0:
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        _step = min(1.0, _left)
+        await asyncio.sleep(_step)
+        _left -= _step
+    return True
+
+
 async def _send_failed_list(client, uid, failed_ids, src_chat):
     """v142: fail hue IDs ki list file user ko bhejo."""
     if not failed_ids:
@@ -1479,15 +1578,34 @@ def _save_json(path, data, backup=True):
     except Exception as e:
         print(f"save {path} failed: {e}", flush=True)
         return
-    # Backup channel set hai to copy wahan bhi bhejo (best-effort, non-blocking)
+    # v172: backup upload debounce — har save par alag task nahi,
+    # ek fname ka ek hi task, 2s ruk kar latest file bhejega.
     fname = os.path.basename(path)
     if backup and BACKUP_CHAT_ID and fname in _BACKUP_KNOWN:
         try:
             loop = asyncio.get_event_loop()
             if loop.is_running():
-                loop.create_task(_backup_upload(fname, path))
+                _schedule_backup(fname, path)
         except Exception:
             pass
+
+
+# v172: read-modify-write ek lock me — do kaam ek saath hue to
+# login/premium/settings ek dusre ka data overwrite nahi karenge.
+_STORE_RMW_LOCK = threading.RLock()
+
+
+def _update_store(path, default, mutator):
+    """v172: file padho, mutator(data) chalao, wahi lock me save karo.
+    Mutator naya data return kare ya None (data wahi badla gaya).
+    Backup upload caller _backup_now se karega (lock ke bahar)."""
+    with _STORE_RMW_LOCK:
+        data = _load_json(path, default)
+        out = mutator(data)
+        if out is not None:
+            data = out
+        _save_json(path, data, backup=False)
+        return data
 
 
 # --- v139: DUPLICATE-COPY RECORD ---
@@ -1616,18 +1734,47 @@ def _free_remaining(uid):
 
 def _free_consume(uid, n):
     """Batch start hote hi quota kato. Khatam ho to allowed se bhi hatao
-    (trial khatam), par free_used record rakho taaki /free dobara na chale."""
-    data = _free_load()
-    entry = data.get(str(uid))
-    if not isinstance(entry, dict):
+    (trial khatam), par free_used record rakho taaki /free dobara na chale.
+    v172: read-modify-write ek lock me (race fix)."""
+    _state = {}
+
+    def _mut(data):
+        entry = data.get(str(uid))
+        if not isinstance(entry, dict):
+            return data
+        entry["remaining"] = max(0, int(entry.get("remaining", 0)) - int(n))
+        data[str(uid)] = entry
+        _state["remaining"] = entry["remaining"]
+        return data
+
+    _update_store(FREE_FILE, {}, _mut)
+    if _state.get("remaining", 1) <= 0:
+        _update_store(ALLOWED_FILE, [],
+                      lambda d: sorted({int(x) for x in d if str(x).isdigit()} - {uid}))
+
+
+def _free_refund(uid, n):
+    """v172: fail/cancel hue messages ka quota wapas do (FREE_LIMIT se
+    zyada kabhi nahi). Quota wapas mile to allowed me bhi wapas daalo."""
+    if not n or int(n) <= 0:
         return
-    entry["remaining"] = max(0, int(entry.get("remaining", 0)) - int(n))
-    data[str(uid)] = entry
-    _free_save(data)
-    if entry["remaining"] <= 0:
-        allowed = _load_allowed()
-        allowed.discard(uid)
-        _save_allowed(allowed)
+    _state = {}
+
+    def _mut(data):
+        entry = data.get(str(uid))
+        if not isinstance(entry, dict):
+            return data
+        entry["remaining"] = min(FREE_LIMIT,
+                                 int(entry.get("remaining", 0)) + int(n))
+        data[str(uid)] = entry
+        _state["remaining"] = entry["remaining"]
+        return data
+
+    _update_store(FREE_FILE, {}, _mut)
+    if _state.get("remaining", 0) > 0:
+        _update_store(ALLOWED_FILE, [],
+                      lambda d: sorted({int(x) for x in d if str(x).isdigit()} | {uid}))
+    print(f"[FREE] quota refund uid={uid} +{int(n)}", flush=True)
 
 
 async def _bot_make_admin(userbot, cid, bot_id, bot_username):
@@ -1673,16 +1820,41 @@ async def _bot_make_admin(userbot, cid, bot_id, bot_username):
 
 
 def _is_allowed(uid: int) -> bool:
+    # v172: OWNER_ID set na ho to koi allowed nahi (pehle bot sabke
+    # liye khul jata tha). OWNER_ID env set karna zaroori hai.
     if OWNER_ID == 0:
-        return True  # open mode: sab allowed
-    if uid in _get_allowed():
-        return True  # free (lifetime) access
-    return _sub_remaining(uid) > 0  # paid access (expiry tak)
+        return False
+    if _is_owner(uid):
+        return True
+    if _sub_remaining(uid) > 0:
+        return True  # paid access (expiry tak)
+    # Env me explicitly allowed hai to hamesha chalega
+    _env_allowed = {int(x) for x in
+                    os.environ.get("ALLOWED_USERS", "").replace(" ", "").split(",")
+                    if x.isdigit()}
+    if uid in _env_allowed:
+        return True
+    if uid in _load_allowed():
+        # v172: premium khatam ho chuka user allowed list me pada ho
+        # (purana /premium wahi daal deta tha) to access band rahega.
+        _fr = _free_remaining(uid)
+        if _fr is not None:
+            return _fr > 0  # free trial: quota bacha ho tabhi
+        if str(uid) in _load_subs():
+            return False  # expired premium — lifetime nahi chalega
+        return True  # normal lifetime access
+    return False
 
 
 async def _logout_user(uid):
     c = USER_CLIENTS.pop(uid, None)
     if c is not None:
+        # v172: sirf disconnect nahi — Telegram session server par bhi
+        # terminate try karo, taaki purana session zinda na rahe.
+        try:
+            await asyncio.wait_for(c.log_out(), timeout=10)
+        except Exception:
+            pass
         try:
             await c.disconnect()
         except Exception:
@@ -1693,17 +1865,32 @@ async def _logout_user(uid):
         _evict_media_sessions(c)
     except Exception:
         pass
-    sessions = _load_json(SESSIONS_FILE, {})
-    if str(uid) in sessions:
-        del sessions[str(uid)]
-        await _save_and_backup(SESSIONS_FILE, sessions)  # v168: pakka backup
+    # v172: sessions read-modify-write ek lock me
+    def _mut_sess(data):
+        data.pop(str(uid), None)
+        return data
+    _update_store(SESSIONS_FILE, {}, _mut_sess)
+    await _backup_now(SESSIONS_FILE)  # v168: pakka backup
+
+
+_USERBOT_LOCKS = {}  # v172: uid -> asyncio.Lock (do client na banein)
 
 
 async def get_userbot(uid):
-    """Is user ka userbot client lao (per-user session, owner fallback)."""
-    global _OWNER_UB_STARTED
+    """Is user ka userbot client lao (per-user session, owner fallback).
+    v172: per-user lock — ek hi user ke do kaam ek saath shuru hue to
+    same session se do client nahi banenge (AUTH_KEY_DUPLICATED risk)."""
     if uid in USER_CLIENTS:
         return USER_CLIENTS[uid]
+    _lock = _USERBOT_LOCKS.setdefault(uid, asyncio.Lock())
+    async with _lock:
+        if uid in USER_CLIENTS:
+            return USER_CLIENTS[uid]
+        return await _get_userbot_locked(uid)
+
+
+async def _get_userbot_locked(uid):
+    global _OWNER_UB_STARTED
     sessions = _load_json(SESSIONS_FILE, {})
     sess = sessions.get(str(uid))
     if sess:
@@ -1779,6 +1966,22 @@ def _bold_text(text):
     text = text.replace("<", "&lt;")
     text = text.replace(">", "&gt;")
     return f"<b>{text}</b>"
+
+
+def _clip_caption(cap):
+    """v172: caption Telegram ki 1024 limit par kaato (bold tag bacha kar)."""
+    if not cap or len(cap) <= 1024:
+        return cap or ""
+    if cap.startswith("<b>") and cap.endswith("</b>"):
+        return "<b>" + cap[3:-4][:1017] + "</b>"
+    return cap[:1024]
+
+
+def _clip_text(text):
+    """v172: text Telegram ki 4096 limit par kaato."""
+    if not text or len(text) <= 4096:
+        return text or ""
+    return text[:4096]
 
 
 def time_formatter(milliseconds: int) -> str:
@@ -1909,19 +2112,23 @@ async def _premium_card(uid, bot_client=None):
         _name = "User"
     if _is_owner(uid):
         _tl, _ed, _et = "Lifetime 👑", "—", "—"
-    elif uid in _get_allowed():
-        _tl, _ed, _et = "Lifetime ✅", "—", "—"
-    else:
+    elif _sub_remaining(uid) > 0:
+        # v172: active premium pehle — allowed list me pada premium
+        # user "Lifetime" nahi dikhega, asli expiry dikhegi.
         _rem = _sub_remaining(uid)
-        if _rem > 0:
+        if True:
             _d, _h = int(_rem // 86400), int((_rem % 86400) // 3600)
             _m = int((_rem % 3600) // 60)
             _tl = f"{_d} ᴅᴀʏꜱ, {_h} ʜᴏᴜʀꜱ, {_m} ᴍɪɴᴜᴛᴇꜱ"
             _exp = time.time() + _rem
             _ed = time.strftime("%d-%m-%Y", time.localtime(_exp))
             _et = time.strftime("%I:%M:%S %p", time.localtime(_exp))
-        else:
-            _tl, _ed, _et = "Expired ❌", "—", "—"
+    elif _free_remaining(uid):
+        _tl, _ed, _et = f"Free trial ({_free_remaining(uid)} bache)", "—", "—"  # v172
+    elif _is_allowed(uid) and _free_remaining(uid) is None:
+        _tl, _ed, _et = "Lifetime ✅", "—", "—"  # v172: asli lifetime hi
+    else:
+        _tl, _ed, _et = "Expired ❌", "—", "—"
     return "\n".join([
         "⚜️ ᴘʀᴇᴍɪᴜᴍ ᴜꜱᴇʀ ᴅᴀᴛᴀ :",
         "",
@@ -2106,10 +2313,10 @@ async def _fetch_chunk(user_client, src_chat, id_chunk):
                     out[m.id] = m
             return out
         except FloodWait as e:
-            wait = e.value + 1
-            print(f"FloodWait on chunk fetch: waiting {wait}s "
+            print(f"FloodWait on chunk fetch: {e.value}s "
                   f"(attempt {attempt+1}/3)", flush=True)
-            await asyncio.sleep(wait)
+            if not await _flood_sleep(e.value):  # v172: cap
+                return None
             last_err = e
         except (TimeoutError, asyncio.TimeoutError, ConnectionError) as e:
             last_err = e
@@ -2261,9 +2468,10 @@ async def fetch_one(user_client, src_chat, msg_id, preloaded=None):
                     return "MISSING"
                 break  # success, exit retry loop
             except FloodWait as e:
-                wait = e.value + 1
-                print(f"FloodWait on {msg_id}: waiting {wait}s (attempt {attempt+1}/3)", flush=True)
-                await asyncio.sleep(wait)
+                print(f"FloodWait on {msg_id}: {e.value}s (attempt {attempt+1}/3)", flush=True)
+                if not await _flood_sleep(e.value):  # v172: cap
+                    last_err = e
+                    break
                 last_err = e
                 continue
             except (TimeoutError, asyncio.TimeoutError, ConnectionError) as e:
@@ -2555,14 +2763,14 @@ async def download_file_classic(user_client, info, prog_msg, stats=None, uid=Non
 # 3 parts = v47 wala safe level (6 se flood badhta hai), delivery order sequential hi rahega.
 # v141: floor hata diya, default 2. Reset/Flood zyada aaye to Koyeb
 # env MULTI_PARTS=1 karke sabse safe mode chal sakta hai.
-MULTI_PARTS = max(2, min(3, int(os.environ.get("MULTI_PARTS", "3"))))  # v166: cap 3, .env me 5 ho tab bhi 3
+MULTI_PARTS = max(2, min(3, _env_int("MULTI_PARTS", 3)))  # v172  # v166: cap 3, .env me 5 ho tab bhi 3
 # v52: 10MB -> 1MB. 2026-10-28 logs me 5-9MB ke BIJZLI PDF (DC4) classic
 # path par ja rahe the, aur classic download_media HAR file par DC4 ko
 # naya auth-export karta hai -> ExportAuthorization FloodWait (121s...).
 # Cached multi session me auth-export sirf pehli baar hota hai, isliye
 # chhoti PDF bhi ab cached session se download hongi. MULTI_PARTS=1 live
 # hai to parts sequential hi rahenge, order/speed rule same hai.
-MULTI_MIN_SIZE = int(os.environ.get("MULTI_MIN_SIZE", str(1 * 1024 * 1024)))
+MULTI_MIN_SIZE = _env_int("MULTI_MIN_SIZE", 1 * 1024 * 1024)  # v172
 MULTI_CHUNK = 1024 * 1024  # 1MB parts (Pyrogram ke get_file jaisa)
 
 # v44 SPEED: media DC session CACHE. Pehle HAR file par naya media session
@@ -2639,7 +2847,7 @@ def _evict_media_sessions(user_client, dc_id=None):
 # code badalne ki zaroorat nahi. 1 = stock save_file (koi badlav nahi).
 # v141: default 3->2, connection par bojh kam. Zyada rukawat aaye to
 # env UPLOAD_WORKERS=1 (stock upload) kar dena.
-UPLOAD_WORKERS = max(1, min(4, int(os.environ.get("UPLOAD_WORKERS", "4"))))  # v152 VPS default 4  # v147: default 3
+UPLOAD_WORKERS = max(1, min(4, _env_int("UPLOAD_WORKERS", 4)))  # v172  # v152 VPS default 4  # v147: default 3
 _UPLOAD_PART_SIZE = 512 * 1024  # SaveBigFilePart ki part size (Kurigram jaisi)
 
 
@@ -2823,9 +3031,11 @@ async def _get_media_pool(user_client, dc_id, n=4):
                 pool.append(await user_client.get_session(
                     dc_id, is_media=True, temporary=True))
             except FloodWait as e:
-                print(f"[POOL] session banane par FloodWait {e.value}s, "
-                      f"wait kar raha hun", flush=True)
-                await asyncio.sleep(e.value + 2)
+                print(f"[POOL] session banane par FloodWait {e.value}s", flush=True)
+                # v172: cap se bada wait ho to pool wahi rok do — lock
+                # pakad kar ghanton wait karne se baaki download rukte the.
+                if not await _flood_sleep(e.value):
+                    break
             except Exception as e:
                 print(f"[POOL] session fail: {e} — jitne bane utne chalenge",
                       flush=True)
@@ -2912,7 +3122,8 @@ async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, d
                                                   f"{e.value}s, phir download "
                                                   f"chalega")
                                 stats.activity_time = time.time()
-                            await asyncio.sleep(e.value + 1)
+                            if not await _flood_sleep(e.value):  # v172: cap
+                                raise
                         except (asyncio.TimeoutError, TimeoutError):
                             if attempt == 3:  # v166
                                 raise
@@ -3059,7 +3270,7 @@ def _flood_seconds(err_text):
     return 60
 
 
-async def download_file(user_client, info, prog_msg, stats=None, uid=None, bot_client=None, dm_prog=None):
+async def download_file(user_client, info, prog_msg, stats=None, uid=None, bot_client=None, dm_prog=None, cancel_event=None):  # v172: cancel_event
     """v41 wrapper: pehle multi-connection download try karo, fail par classic.
     v52: FloodWait par file ko turant fail mat karo — poora wait karke
     ek baar dobara try karo. 2026-10-28 logs me 121s ExportAuthorization
@@ -3077,8 +3288,20 @@ async def download_file(user_client, info, prog_msg, stats=None, uid=None, bot_c
     hi nahi (koi [REFETCH] line nahi aayi). Ab size mismatch / 0-byte par
     bhi fresh fetch + retry hoga, sirf expired string par nahi."""
     msg_id = info.get("msg_id")
+    # v172: disk space check — jagah na ho to download shuru hi mat karo
+    _fsize = info.get("file_size", 0) or 0
+    if _fsize > 0:
+        try:
+            _free_disk = shutil.disk_usage(DATA_DIR if os.path.isdir(DATA_DIR) else ".").free
+            if _free_disk < _fsize + 100 * 1024 * 1024:
+                info["download_error"] = "disk full"
+                print(f"[DISK] msg {msg_id}: disk me jagah nahi "
+                      f"({_free_disk // 1048576}MB free, file {_fsize // 1048576}MB)", flush=True)
+                return None
+        except Exception:
+            pass
     # v53: reference age limit (env se badal sakte ho, default 30 min)
-    _refresh_age = int(os.environ.get("REFRESH_AGE_SEC", "1800"))
+    _refresh_age = _env_int("REFRESH_AGE_SEC", 1800)  # v172
 
     async def _attempt():
         if (user_client and info.get("target_msg")
@@ -3137,7 +3360,7 @@ async def download_file(user_client, info, prog_msg, stats=None, uid=None, bot_c
     # aur pehle file turant fail ho jati thi. Wait karke retry karne se
     # wo file bach jayegi — wait ke dauraan batch rukega, fail nahi hoga.
     _fw = _flood_seconds(info.get("download_error") or "")
-    if _fw is not None:
+    if _fw is not None and _fw <= 300:  # v172: cap se bada wait nahi
         print(f"[RETRY] FloodWait {msg_id}: {_fw}s wait karke dobara try",
               flush=True)
         if prog_msg is not None:
@@ -3147,7 +3370,8 @@ async def download_file(user_client, info, prog_msg, stats=None, uid=None, bot_c
                     f"⏳ Telegram limit — {_fw}s wait, phir dobara try • ID `{msg_id}`")
             except Exception:
                 pass
-        await asyncio.sleep(_fw + 5)
+        if not await _flood_sleep(_fw, cancel_event):  # v172: cap + cancel
+            return result
         info["download_error"] = None
         info["file_path"] = None
         result = await _attempt()
@@ -3212,6 +3436,7 @@ def _needs_file(s, info):
 
 async def _send_by_file_id(client, dest, kind, file_id, caption, info, topic_id=None):
     """file_id se bhejo — INSTANT, server-side (no download/upload)."""
+    caption = _clip_caption(caption or "")  # v172: 1024 limit
     kw = {"reply_to_message_id": topic_id} if topic_id else {}
     # Caption _bold_text() se HTML (<b>...</b>) me aata hai — bina parse_mode
     # ke Telegram tags ko literal text dikhayega, isliye HTML mode zaroori hai.
@@ -3279,6 +3504,7 @@ async def _botapi_send_to_topic(kind, file_id=None, file_path=None,
     if not BOT_TOKEN or not LOG_GROUP_ID or not topic_id:
         return False
     info = info or {}
+    caption = _clip_caption(caption or "") if kind != "text" else _clip_text(caption or "")  # v172
     try:
         method_map = {
             "video": "sendVideo", "audio": "sendAudio", "photo": "sendPhoto",
@@ -3328,11 +3554,9 @@ async def _botapi_send_to_topic(kind, file_id=None, file_path=None,
                 return False
             param = {"video": "video", "audio": "audio", "photo": "photo",
                      "voice": "voice", "video_note": "video_note"}.get(kind, "document")
-            # v40 FIX: pehle file object add_field ke baad close() ho rahi
-            # thi — aiohttp post ke waqt band file padhne ki koshish karta
-            # tha. Ab pehle bytes padh lo, phir form me daalo.
-            with open(file_path, "rb") as f:
-                files = {param: f.read()}
+            # v172: poori file RAM me mat padho (50MB tak RAM khaati thi) —
+            # file handle stream hoga, post ke baad band hoga (neeche).
+            files = {param: open(file_path, "rb")}
         else:
             return False
         sess = await _http()
@@ -3342,8 +3566,15 @@ async def _botapi_send_to_topic(kind, file_id=None, file_path=None,
                 form.add_field(k, v)
             for k, payload in files.items():
                 form.add_field(k, payload, filename=os.path.basename(file_path))
-            async with sess.post(url, data=form, timeout=300) as resp:
-                result = await resp.json()
+            try:
+                async with sess.post(url, data=form, timeout=300) as resp:
+                    result = await resp.json()
+            finally:
+                for _fh in files.values():  # v172: stream handle band karo
+                    try:
+                        _fh.close()
+                    except Exception:
+                        pass
         else:
             async with sess.post(url, data=data, timeout=60) as resp:
                 result = await resp.json()
@@ -3449,7 +3680,7 @@ async def _raw_send_to_topic(client, peer, topic_id, kind, file_id=None,
             return False
         # Caption _bold_text() se HTML (<b>) me hai — raw API ko tags
         # hatake bold entity deni padti hai, warna tags literal dikhenge.
-        cap_text = caption or ""
+        cap_text = _clip_caption(caption or "")  # v172: 1024 limit
         cap_entities = None
         if (cap_text.startswith("<b>") and cap_text.endswith("</b>")
                 and len(cap_text) > 7):
@@ -3751,7 +3982,9 @@ async def upload_one(client, userbot, uid, dest_chat, topic_id, status_msg, info
             except Exception:
                 tpl = s["caption"]
             c = f"{c}\n{tpl}" if c else tpl
-        return _bold_text(c) if c else ""
+        # v172: caption 1024 limit par kaato, warna direct aur fallback
+        # dono fail hote the aur poora download barbaad jata tha.
+        return _clip_caption(_bold_text(c)) if c else ""
 
     def _clean():
         if info.get("tmpdir"):
@@ -3833,6 +4066,12 @@ async def upload_one(client, userbot, uid, dest_chat, topic_id, status_msg, info
             _processed_text = apply_text_rules(_original_text, s)
             _source_entities = info.get("entities") or []
             _raw_entities = info.get("raw_entities") or []
+            # v172: text 4096 limit par kaato; kata ho to entities ke
+            # offsets galat ho jayenge, isliye wo hata do (plain jayega).
+            if len(_processed_text) > 4096:
+                _processed_text = _clip_text(_processed_text)
+                _source_entities = []
+                _raw_entities = []
             _sent_txt_id = None
 
             # Raw fallback entities ko raw SendMessage se bhejo. Isse custom
@@ -3950,18 +4189,27 @@ async def upload_one(client, userbot, uid, dest_chat, topic_id, status_msg, info
                       flush=True)
             print(f"Fast path failed ({info['msg_id']}) — downloading...",
                   flush=True)
-        # === v88: TRANSFER BAND — direct upload wapas ===
-        # User ne video wala rasta maanga: instant copy nahi, balki
-        # download+upload, aur uploading complete hote hi delivery.
-        # Isliye transfer try hi nahi hoga, seedha slow path chalega.
-        # (_transfer_fast code maujood hai, par v88 me call nahi hoga.)
-        if False and (file_id and (fast_only or not _needs_file(s, info))
+        # v172: PRIVATE DIRECT-FIRST WAPAS — pehle yahan `if False` tha,
+        # isliye private batch me direct copy kabhi try hi nahi hoti thi
+        # aur har file download+upload se jati thi (speed ki badi wajah).
+        # Ab v140 wala behaviour: private/clone direct-first, fail par
+        # neeche download+upload fallback apne aap chalega.
+        if (file_id and (fast_only or not _needs_file(s, info))
                 and userbot is not None and userbot is not client):
             ok = await _transfer_fast(
                 client, userbot, dest_chat, group_id, topic_id,
                 kind, file_id, cap, info)
             if ok:
                 info["delivered_fast"] = True
+                # v172: progress card "Sent" par le jao (direct path jaisa)
+                _done = f"✅ {_fancy('Sent')} • ID `{info.get('msg_id')}`"
+                if prog_msg is not None:
+                    await safe_edit(prog_msg, _done)
+                if dest_prog_msg is not None:
+                    await safe_edit(dest_prog_msg, _done)
+                if info.get("pinned") and _dest_is_channel and isinstance(ok, int):
+                    if await _pin_delivered(userbot, client, dest_chat, ok):
+                        info["pinned_done"] = True
                 return True
             print(f"Transfer fast failed ({info['msg_id']}) — downloading...",
                   flush=True)
@@ -4020,11 +4268,13 @@ async def upload_one(client, userbot, uid, dest_chat, topic_id, status_msg, info
             th = s["thumb_file_id"]
 
         # settings: watermarks
+        # v172: watermark thread me — synchronous encode poora bot
+        # (event loop) rok deta tha, watchdog restart bhi kar sakta tha.
         if kind == "document" and new_base.lower().endswith(".pdf") and s["pdf_wm"]:
-            fp = apply_pdf_watermark(fp, s["pdf_wm"], info["tmpdir"])
+            fp = await asyncio.to_thread(apply_pdf_watermark, fp, s["pdf_wm"], info["tmpdir"])
             info["file_path"] = fp
         if kind == "video" and s["video_wm"]:
-            fp = apply_video_watermark(fp, s["video_wm"], info["tmpdir"])
+            fp = await asyncio.to_thread(apply_video_watermark, fp, s["video_wm"], info["tmpdir"])
             info["file_path"] = fp
 
         # settings: upload method
@@ -4083,8 +4333,23 @@ async def upload_one(client, userbot, uid, dest_chat, topic_id, status_msg, info
                     dchat, document=fp, caption=cap, **prog, **kw)
 
         # personal delivery (progress ke saath)
+        # v172: FloodWait par wait karke ek baar retry — pehle wait ke
+        # baad bhi file fail gin li jati thi. Bada wait cap par fail.
+        sent_msg = None
+        for _up_try in range(2):
+            try:
+                sent_msg = await _do_send(dest_chat, None, True)
+                break
+            except FloodWait as e:
+                print(f"[UPLOAD] msg {info.get('msg_id')}: FloodWait {e.value}s (try {_up_try + 1}/2)", flush=True)
+                if _up_try == 1 or not await _flood_sleep(e.value):
+                    _clean()
+                    return False
+            except Exception as e:
+                print(f"Personal upload failed ({info.get('msg_id')}): {e}", flush=True)
+                _clean()
+                return False
         try:
-            sent_msg = await _do_send(dest_chat, None, True)
             # v109: photo/voice/video_note par upload callback nahi chalta
             # (progress sirf video/document/audio par) — dono cards ko
             # "Sent" par le jao, warna "Preparing…" atka rahega.
@@ -4094,15 +4359,8 @@ async def upload_one(client, userbot, uid, dest_chat, topic_id, status_msg, info
                     await safe_edit(prog_msg, _done2)
                 if dest_prog_msg is not None:
                     await safe_edit(dest_prog_msg, _done2)
-        except FloodWait as e:
-            print(f"[BATCH FAIL] msg {info.get('msg_id')}: Personal upload FloodWait {e.value}s", flush=True)
-            await asyncio.sleep(e.value + 1)
-            _clean()
-            return False
-        except Exception as e:
-            print(f"Personal upload failed ({info.get('msg_id')}): {e}", flush=True)
-            _clean()
-            return False
+        except Exception:
+            pass  # v172: card edit fail delivery fail nahi hai
 
         # v96 PIN-COPY (batch->channel): dest channel hai aur source me
         # pinned tha to dest me bhi pin karo. Personal chat me pin nahi.
@@ -4125,18 +4383,22 @@ async def upload_one(client, userbot, uid, dest_chat, topic_id, status_msg, info
                 if ok:
                     print(f"Group copy instant (file_id) for {info.get('msg_id')}", flush=True)
             if not ok:
-                ok = await _botapi_send_to_topic(
-                    send_kind, file_path=fp, caption=cap,
-                    topic_id=topic_id, info=info)
-            if not ok:
+                # v172: log copy ke liye sirf EK upload try — pehle botapi
+                # upload, phir raw upload, phir ek aur send hota tha
+                # (ek file par teen upload, speed aadhi se bhi kam).
+                # Personal delivery ho chuki hai, log copy best-effort hai.
                 try:
-                    peer = await client.resolve_peer(group_id)
-                    ok = await _raw_send_to_topic(
-                        client, peer, topic_id, send_kind,
-                        file_path=fp, caption=cap, info=info, thumb=th)
+                    if os.path.exists(fp) and os.path.getsize(fp) <= 50 * 1024 * 1024:
+                        ok = await _botapi_send_to_topic(
+                            send_kind, file_path=fp, caption=cap,
+                            topic_id=topic_id, info=info)
                     if not ok:
-                        print(f"Group topic upload failed, trying fallback", flush=True)
-                        await _do_send(group_id, None, False)
+                        peer = await client.resolve_peer(group_id)
+                        ok = await _raw_send_to_topic(
+                            client, peer, topic_id, send_kind,
+                            file_path=fp, caption=cap, info=info, thumb=th)
+                    if not ok:
+                        print("Group topic log copy fail — personal delivery ho gayi hai, aage badh rahe hain", flush=True)
                 except Exception as e:
                     print(f"Group upload failed: {e}", flush=True)
         elif group_id:
@@ -4149,8 +4411,9 @@ async def upload_one(client, userbot, uid, dest_chat, topic_id, status_msg, info
         return True
 
     except FloodWait as e:
+        # v172: bada FloodWait cap par — ghanton sleep nahi, file fail
         print(f"[BATCH FAIL] msg {info.get('msg_id')}: Upload FloodWait {e.value}s", flush=True)
-        await asyncio.sleep(e.value + 1)
+        await _flood_sleep(e.value)
         return False
     except Exception as e:
         print(f"Upload error on {info.get('msg_id')}: {e}", flush=True)
@@ -4317,14 +4580,15 @@ _RESUME_LOCK = set()
 
 def _batch_save_progress(uid, src_chat, start_id, end_id, last_done_id, public_fast=False):
     try:
-        data = _load_json(BATCH_RESUME_FILE, {})
-        if not isinstance(data, dict):
-            data = {}
-        data[str(uid)] = {
-            "src_chat": src_chat, "start_id": start_id, "end_id": end_id,
-            "last_done_id": last_done_id, "public_fast": bool(public_fast),
-        }
-        _save_json(BATCH_RESUME_FILE, data)
+        def _mut(data):  # v172: atomic read-modify-write
+            if not isinstance(data, dict):
+                data = {}
+            data[str(uid)] = {
+                "src_chat": src_chat, "start_id": start_id, "end_id": end_id,
+                "last_done_id": last_done_id, "public_fast": bool(public_fast),
+            }
+            return data
+        _update_store(BATCH_RESUME_FILE, {}, _mut)
     except Exception as e:
         print(f"[RESUME] save fail: {e}", flush=True)
 
@@ -4343,10 +4607,9 @@ def _batch_get_progress(uid):
 
 def _batch_clear_progress(uid):
     try:
-        data = _load_json(BATCH_RESUME_FILE, {})
-        if isinstance(data, dict) and str(uid) in data:
-            data.pop(str(uid), None)
-            _save_json(BATCH_RESUME_FILE, data)
+        # v172: atomic read-modify-write
+        _update_store(BATCH_RESUME_FILE, {},
+                      lambda d: (d.pop(str(uid), None), d)[1] if isinstance(d, dict) else {})
     except Exception:
         pass
 
@@ -4469,6 +4732,20 @@ async def _resolve_batch_source(client, userbot, chat_id):
             chat = await userbot.get_chat(chat_id)
         except Exception:
             chat = None
+    if chat is None:
+        # v172: -100 ID resolve na ho to dialogs warm karke ek baar aur
+        # try karo — warna public channel private maan liya jata tha aur
+        # poora batch slow download raste par chala jata tha.
+        for _c in (userbot, client):
+            if _c is None:
+                continue
+            try:
+                await _c.get_dialogs(limit=500)
+                chat = await _c.get_chat(chat_id)
+                if chat is not None:
+                    break
+            except Exception:
+                chat = None
     if chat is None:
         return None, is_public, False
     if getattr(chat, "username", None):
@@ -4755,15 +5032,37 @@ async def _resume_dest_choice(client, query, choice):
         await run_clone(client, uid, _src, status_msg,
                         only_topic=_fold149, range_start=ctx["start"],
                         range_end=ctx["end"], dest_channel=_dest_override,
-                        dest_title=_auto_title, mode_label="Extract")
+                        dest_title=_auto_title, mode_label="Extract",
+                        free_charged=ctx.get("free_charged", 0))  # v172
         return
     await run_batch(client, uid, _src, ctx["start"], ctx["end"], status_msg,
                     public_fast=ctx.get("is_pub", False),
                     only_topic=ctx.get("only_topic"),
-                    dest_override=_dest_override)
+                    dest_override=_dest_override,
+                    free_charged=ctx.get("free_charged", 0))  # v172
 
 
-async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, public_fast=False, only_topic=None, dest_override=None):
+async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, public_fast=False, only_topic=None, dest_override=None, free_charged=0):
+    """v172: ek saath chalne wale batch/clone par PARALLEL_TASKS limit,
+    aur naya batch shuru hone se pehle purana poori tarah rukne ka wait
+    (warna purana batch naye ki resume entry bigaad deta tha)."""
+    _old_ev = ACTIVE_BATCHES.get(owner_id)
+    _old_task = BATCH_TASKS.get(owner_id)
+    if _old_ev is not None and _old_task is not None and not _old_task.done() \
+            and _old_task is not asyncio.current_task():
+        _old_ev.set()
+        try:
+            await asyncio.wait_for(asyncio.shield(_old_task), timeout=180)
+        except Exception:
+            print(f"[BATCH] purana batch 180s me nahi ruka (owner {owner_id}) — naya shuru kar rahe hain", flush=True)
+    async with _TASK_SEM:
+        return await _run_batch_inner(
+            client, owner_id, src_chat, start_id, end_id, status_msg,
+            public_fast=public_fast, only_topic=only_topic,
+            dest_override=dest_override, free_charged=free_charged)
+
+
+async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_msg, public_fast=False, only_topic=None, dest_override=None, free_charged=0):
     # PUBLIC source (username wala link, t.me/name/...): login ki zaroorat
     # NAHI — public channel ko bot khud padh sakta hai, aur bot se fetch
     # kiya gaya file_id BOT ka apna hota hai, isliye fast path (file_id
@@ -4796,6 +5095,17 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
             print(f"[BATCH] source: {src_chat} (resolve nahi hua)", flush=True)
     except Exception as _e:
         print(f"[BATCH] source resolve fail: {_e}", flush=True)
+    # v172: range sanity cap — galat bada number RAM bhar kar bot
+    # gira sakta tha. Ek batch me max 10000 ID.
+    if end_id - start_id + 1 > 10000:
+        await client.send_message(
+            owner_id,
+            f"❌ Range bahut bada hai (`{end_id - start_id + 1}` IDs). "
+            "Ek batch me max `10000` IDs rakho, phir agla batch chalao.")
+        await safe_edit(status_msg, "❌ Range bahut bada hai (max 10000).")
+        if free_charged:
+            _free_refund(owner_id, free_charged)  # v172
+        return
     if is_public:
         fetch_client = client  # bot khud fetch karega, file_id bot ka apna
     elif not userbot:
@@ -4804,11 +5114,13 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
             "❌ Login required. Use /login first.",
         )
         await safe_edit(status_msg, "❌ Login required.")
+        if free_charged:
+            _free_refund(owner_id, free_charged)  # v172: kaam hua hi nahi
         return
     else:
         fetch_client = userbot
 
-    ids = list(range(start_id, end_id + 1))
+    ids = range(start_id, end_id + 1)  # v172: list nahi, range object
     total = len(ids)
     _batch_save_progress(owner_id, src_chat, start_id, end_id, start_id - 1, public_fast)
     # v51: naya batch purane batch ko rok de. Pehle purana batch chalta
@@ -4867,11 +5179,12 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
                 # ho rahi hogi, taaki user ko video jaisa UPLOADING dikhe,
                 # DOWNLOAD ka lamba wait na dikhe. (v87 me ye prefetch
                 # transfer ke liye band kiya gaya tha, ab transfer band hai.)
+                # v172: private source par bhi direct-first chalega, isliye
+                # file_id ho aur settings na lagi hon to prefetch download
+                # MAT karo — pehle har private file background me download
+                # hoti thi chahe direct copy ho sakti ho.
                 needs_dl = (
-                    fetch_client is not client   # private source: upload ke liye file chahiye hi
-                    or not info.get("file_id")
-                    # v49 /public: settings ke liye bhi prefetch download MAT
-                    # karo — file file_id se instant jayegi, download bekar hai
+                    not info.get("file_id")
                     or (not public_fast and _needs_file(s, info))
                 )
                 if needs_dl:
@@ -4888,6 +5201,7 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
 
     # Status message ko PIN karo taaki upar dikhe (2 tareeke try honge)
     pinned = await _pin_status(client, owner_id, status_msg.id)
+    _hb_task = None  # v172: finally me NameError na aaye
     try:
         # Pinned batch status — live update hoga (sirf batch overview)
         await _update_batch_status(status_msg, stats, force=True)
@@ -4953,14 +5267,20 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
                                 dest_chat, src_chat, list(_sub),
                                 drop_author=True)
                             _n142 = len(_sent142) if isinstance(_sent142, list) else 1
-                            for _m142 in _sub[:_n142]:
-                                _dedup_mark(_dedup_k, _m142)
-                            if isinstance(_sent142, list):
-                                _sent_all.extend(_sent142[:_n142])
                             if _n142 < len(_sub):
-                                print(f"[PUBLIC] v144 batch copy aadhi ({_n142}/{len(_sub)}), bachi ek-ek jayengi", flush=True)
+                                # v172: aadhi copy par koi ID dedup mark
+                                # NAHI hoga — pehle pehle-utne ID mark ho
+                                # jate the, beech wali file chup-chaap miss
+                                # ho jati thi aur dobara kabhi nahi aati thi.
+                                # Ab poora hissa ek-ek wale raste se jayega
+                                # (kuch duplicate aa sakte hain, miss nahi).
+                                print(f"[PUBLIC] batch copy aadhi ({_n142}/{len(_sub)}), poora hissa ek-ek jayega", flush=True)
                                 _chunk_done = False
                                 break
+                            for _m142 in _sub:
+                                _dedup_mark(_dedup_k, _m142)
+                            if isinstance(_sent142, list):
+                                _sent_all.extend(_sent142)
                         except FloodWait as _e142:
                             _gap_flood(owner_id)
                             print(f"[PUBLIC] v144 batch copy FloodWait {_e142.value}s, ek-ek wala rasta chalega", flush=True)
@@ -5308,7 +5628,8 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
         if ACTIVE_BATCHES.get(owner_id) is cancel_event:
             ACTIVE_BATCHES.pop(owner_id, None)
         _dedup_flush()  # v139
-        _hb_task.cancel()  # v153 heartbeat band
+        if _hb_task is not None:  # v172
+            _hb_task.cancel()  # v153 heartbeat band
         # Background prefetch task roko + uske temp files saaf karo
         if locals().get("pending_task") is not None:
             try:
@@ -5326,6 +5647,10 @@ async def run_batch(client, owner_id, src_chat, start_id, end_id, status_msg, pu
 
     async with stats.lock:
         ok, fail, done = stats.ok, stats.fail, stats.done
+    if free_charged and fail:
+        # v172: fail hue messages ka free quota wapas (cancel par bache
+        # hue resume se jayenge, isliye unka quota wapas nahi)
+        _free_refund(owner_id, min(fail, free_charged))
     if cancel_event.is_set() and (done < total):
         # Ruka hua batch: resume entry rakho, backup ek baar upload karo,
         # aur RESUME BUTTON wala message bhejo (pinned status par button
@@ -5511,6 +5836,7 @@ async def _clone_send_text(userbot, dest_peer, topic_id, text):
     import random as _rand
     if not text:
         return False
+    text = _clip_text(text)  # v172: 4096 limit
     try:
         # v167: clone ka text bhi sara bold (premium look)
         _tu16 = len(text.encode("utf-16-le")) // 2
@@ -6193,12 +6519,21 @@ async def _run_sendallrange_inner(client, uid, src_chat, start_id, end_id, statu
         await message_reply(status_msg, "❌ Koi channel saved nahi hai. Pehle "
                             "`/mkchannels` ya `/addchannel` se channels jodo.")
         return
-    ids = list(range(start_id, end_id + 1))
+    # v172: range cap + chunk-chunk fetch (poori list memory me nahi)
+    if end_id - start_id + 1 > 10000:
+        await message_reply(status_msg, "❌ Range bahut bada hai — ek baar me max `10000` IDs rakho.")
+        return
+    ids = range(start_id, end_id + 1)
     msgs = {}
     try:
-        chunk = await _fetch_chunk(userbot, src_chat, ids)
-        if isinstance(chunk, dict):
-            msgs = chunk
+        for _cs in range(start_id, end_id + 1, FETCH_CHUNK):
+            if _ev.is_set():
+                break
+            chunk = await _fetch_chunk(
+                userbot, src_chat,
+                list(range(_cs, min(_cs + FETCH_CHUNK, end_id + 1))))
+            if isinstance(chunk, dict):
+                msgs.update(chunk)
     except Exception as e:
         print(f"[SENDALLRANGE] chunk fetch fail: {e}", flush=True)
     if not msgs:
@@ -7219,7 +7554,18 @@ async def run_export(client, uid, src_chat, status_msg):
         await message_reply(status_msg, f"❌ List bhejna fail: {e}")
 
 
-async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_start=None, range_end=None, dest_override=None, dest_title=None, mode_label="Clone", dest_channel=None):
+async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_start=None, range_end=None, dest_override=None, dest_title=None, mode_label="Clone", dest_channel=None, free_charged=0):
+    """v172: PARALLEL_TASKS limit ke andar clone chalao."""
+    async with _TASK_SEM:
+        return await _run_clone_inner(
+            client, uid, src_chat, status_msg, only_topic=only_topic,
+            range_start=range_start, range_end=range_end,
+            dest_override=dest_override, dest_title=dest_title,
+            mode_label=mode_label, dest_channel=dest_channel,
+            free_charged=free_charged)
+
+
+async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, range_start=None, range_end=None, dest_override=None, dest_title=None, mode_label="Clone", dest_channel=None, free_charged=0):
     """Poora clone: topics nikalo -> naya private group -> same folders ->
     har folder ki saari messages (oldest-first) copy karo. Sequential, ek-ek karke.
     v72: only_topic diya ho to sirf wahi folder nikalega, range_start/end
@@ -7234,6 +7580,9 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
     CLONE_SKIP[uid] = set()  # v136: skip-folder button ke liye
     _skipset = CLONE_SKIP[uid]
     _ctrl_msg = None  # v136: skip control message (neeche banta hai)
+    _clone_hb = None  # v172: finally me NameError na aaye
+    copied = failed = skipped = 0  # v172: early return par bhi defined
+    _free_charged_clone = free_charged  # v172: caller pehle kaat chuka ho to
     try:
         try:
             src = await userbot.get_chat(src_chat)
@@ -7279,6 +7628,20 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
             await message_reply(status_msg, "❌ Is range me koi message nahi mila — source ya range check karo.")
             return
         _total_ids = _hi - _lo + 1
+        # v172: free trial quota clone/group raste par bhi — pehle yahan
+        # koi check nahi tha, free user unlimited nikaal sakta tha.
+        if not _free_charged_clone:
+            _fr_clone = _free_remaining(uid)
+            if _fr_clone is not None:
+                if _total_ids > _fr_clone:
+                    await message_reply(
+                        status_msg,
+                        f"⛔ Free trial me sirf `{_fr_clone}` messages bache hain, "
+                        f"is clone me `{_total_ids}` IDs hain.\n"
+                        f"Range `{_fr_clone}` tak rakho, ya premium lo.")
+                    return
+                _free_consume(uid, _total_ids)
+                _free_charged_clone = _total_ids
         _lost = []  # v135: jo window 3 try ke baad bhi na mile (report hoga)
 
         async def _fetch_window(_wstart):
@@ -7565,7 +7928,7 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
                                 except Exception:
                                     pass
                             continue
-                        fp = await download_file(userbot, info, _dprog, _cstats, uid, client, _dmprog)
+                        fp = await download_file(userbot, info, _dprog, _cstats, uid, client, _dmprog, cancel_event=cancel_event)  # v172
                         if not fp:
                             failed += 1
                             _failed_ids.append(m.id)  # v143
@@ -7875,7 +8238,11 @@ async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_st
         CLONE_ACTIVE.pop(uid, None)
         CLONE_SKIP.pop(uid, None)
         CLONE_CUR_FOLDER.pop(uid, None)
-        _clone_hb.cancel()  # v163
+        if _clone_hb is not None:  # v172
+            _clone_hb.cancel()  # v163
+        if _free_charged_clone:
+            # v172: jo copy nahi hue (fail/skip/cancel) unka quota wapas
+            _free_refund(uid, max(0, _free_charged_clone - copied))
 
 
 async def message_reply(status_msg, text):
@@ -8472,15 +8839,19 @@ async def premium_handler(client, message):
         return
     target = int(parts[1])
     days = int(parts[2])
-    subs = _load_subs()
     now = time.time()
-    old_expiry = subs.get(str(target), {}).get("expiry", 0)
-    base = old_expiry if old_expiry > now else now
-    subs[str(target)] = {"expiry": base + days * 86400}
-    await _save_and_backup(SUBS_FILE, subs)
-    allowed = _load_allowed()
-    allowed.add(target)
-    await _save_and_backup(ALLOWED_FILE, sorted(allowed))
+
+    def _mut_subs(subs):  # v172: atomic read-modify-write
+        old_expiry = subs.get(str(target), {}).get("expiry", 0)
+        base = old_expiry if old_expiry > now else now
+        subs[str(target)] = {"expiry": base + days * 86400}
+        return subs
+
+    _update_store(SUBS_FILE, {}, _mut_subs)
+    await _backup_now(SUBS_FILE)
+    # v172: premium user ko allowed list me NAHI dalenge — warna expiry
+    # ke baad bhi lifetime access chalta rehta tha. _is_allowed premium
+    # expiry khud check karta hai.
     await message.reply_text(f"👑 `{target}` ko {days} din ka premium mil gaya.")
 
 
@@ -8495,13 +8866,12 @@ async def unallow_handler(client, message):
         await message.reply_text("Usage: `/unallow <user_id>`")
         return
     target = int(parts[1])
-    allowed = _load_allowed()
-    allowed.discard(target)
-    await _save_and_backup(ALLOWED_FILE, sorted(allowed))  # v168
-    subs = _load_subs()
-    if str(target) in subs:
-        del subs[str(target)]
-        await _save_and_backup(SUBS_FILE, subs)  # v168: premium change pakka backup
+    # v172: atomic read-modify-write
+    _update_store(ALLOWED_FILE, [],
+                  lambda d: sorted({int(x) for x in d if str(x).isdigit()} - {target}))
+    await _backup_now(ALLOWED_FILE)  # v168
+    _update_store(SUBS_FILE, {}, lambda d: (d.pop(str(target), None), d)[1])
+    await _backup_now(SUBS_FILE)  # v168: premium change pakka backup
     ev = ACTIVE_BATCHES.get(target)
     if ev is not None:
         ev.set()
@@ -8515,7 +8885,7 @@ async def users_handler(client, message):
     if not _is_owner(uid):
         await message.reply_text("⛔ Owner only.")
         return
-    free = sorted(u for u in _get_allowed() if u != OWNER_ID)
+    free = sorted(u for u in _get_allowed() if u != OWNER_ID and _is_allowed(u))  # v172
     free_lines = "\n".join(f"• `{x}`" for x in free) or "—"
     subs = _load_subs()
     now = time.time()
@@ -8553,16 +8923,18 @@ async def free_handler(client, message):
             "⛔ Tum /free pehle hi use kar chuke ho — ye sirf ek baar milta hai.\n"
             "Aage ke liye owner se premium lo.")
         return
-    if uid in _get_allowed():
-        # Normal user pehle se hai — use trial me mat daalo, warna uska
-        # normal access 10-message limit me aa jayega.
+    if _is_allowed(uid):
+        # v172: asli access hai tabhi roko — expired premium wala
+        # allowed list me pada ho to use trial mil sakta hai.
         await message.reply_text("✅ Tumhare paas pehle se access hai, /free ki zaroorat nahi hai.")
         return
-    data[str(uid)] = {"remaining": FREE_LIMIT, "used": True}
-    await _save_and_backup(FREE_FILE, data)  # v168
-    allowed = _load_allowed()
-    allowed.add(uid)
-    await _save_and_backup(ALLOWED_FILE, sorted(allowed))  # v168
+    # v172: atomic read-modify-write
+    _update_store(FREE_FILE, {},
+                  lambda d: (d.__setitem__(str(uid), {"remaining": FREE_LIMIT, "used": True}), d)[1])
+    await _backup_now(FREE_FILE)  # v168
+    _update_store(ALLOWED_FILE, [],
+                  lambda d: sorted({int(x) for x in d if str(x).isdigit()} | {uid}))
+    await _backup_now(ALLOWED_FILE)  # v168
     await message.reply_text(
         "🎉 **FREE trial mil gaya!**\n\n"
         f"• Sirf **{FREE_LIMIT} messages** nikal sakte ho (total, sab batches mila ke)\n"
@@ -8797,10 +9169,7 @@ async def _rc_leave_all(client, query):
             await userbot.leave_chat(_cid)
             _ok += 1
         except FloodWait as e:
-            try:
-                await asyncio.sleep(e.value + 1)
-            except Exception:
-                pass
+            await _flood_sleep(e.value)  # v172: cap
             try:
                 await userbot.leave_chat(_cid)
                 _ok += 1
@@ -8974,9 +9343,10 @@ async def _finish_login(client, message, st):
             await old.disconnect()
         except Exception:
             pass
-    sessions = _load_json(SESSIONS_FILE, {})
-    sessions[str(uid)] = sess
-    await _save_and_backup(SESSIONS_FILE, sessions)  # v168: login pakka backup
+    # v172: atomic read-modify-write
+    _update_store(SESSIONS_FILE, {},
+                  lambda d: (d.__setitem__(str(uid), sess), d)[1])
+    await _backup_now(SESSIONS_FILE)  # v168: login pakka backup
     USER_CLIENTS[uid] = tmp
     LOGIN_STATES.pop(uid, None)
 
@@ -9166,21 +9536,25 @@ def get_settings(uid):
 
 
 def save_settings(uid, s):
-    all_s = _load_json(SETTINGS_FILE, {})
-    all_s[str(uid)] = s
-    _save_json(SETTINGS_FILE, all_s)
+    # v172: atomic read-modify-write
+    _update_store(SETTINGS_FILE, {},
+                  lambda d: (d.__setitem__(str(uid), s), d)[1])
 
 
 def update_setting(uid, key, value):
-    s = get_settings(uid)
-    s[key] = value
-    save_settings(uid, s)
+    # v172: poora read-modify-write ek lock me
+    def _mut(all_s):
+        s = dict(DEFAULT_SETTINGS)
+        s.update(all_s.get(str(uid), {}))
+        s[key] = value
+        all_s[str(uid)] = s
+        return all_s
+    _update_store(SETTINGS_FILE, {}, _mut)
 
 
 def reset_settings(uid):
-    all_s = _load_json(SETTINGS_FILE, {})
-    all_s.pop(str(uid), None)
-    _save_json(SETTINGS_FILE, all_s)
+    # v172: atomic read-modify-write
+    _update_store(SETTINGS_FILE, {}, lambda d: (d.pop(str(uid), None), d)[1])
 
 
 def settings_keyboard(uid):
@@ -10248,13 +10622,21 @@ async def message_dispatcher(client, message):
             start_id, end_id = end_id, start_id
 
         total_files = end_id - start_id + 1
-        # v108: range UNLIMITED — BATCH_LIMIT check hata diya gaya hai.
-
+        # v172: is purane raste par bhi free quota check (bypass band)
+        _fr_pub = _free_remaining(user_id)
+        if _fr_pub is not None and total_files > _fr_pub:
+            await message.reply_text(
+                f"⛔ Free trial me sirf `{_fr_pub}` messages bache hain, tumne `{total_files}` maange hain.")
+            return
+        _fc_pub = 0
+        if _fr_pub is not None:
+            _free_consume(user_id, total_files)
+            _fc_pub = total_files
         status_msg = await message.reply_text(
             f"Public fast started — `{total_files}` items."
         )
         await run_batch(client, user_id, chat_id, start_id, end_id, status_msg,
-                        public_fast=True)
+                        public_fast=True, free_charged=_fc_pub)  # v172
         return
 
     elif (
@@ -10646,8 +11028,10 @@ async def message_dispatcher(client, message):
                 f"⛔ Free trial me sirf `{_fr}` messages bache hain, tumne `{total_files}` maange hain.\n"
                 f"Range `{_fr}` tak rakho, ya premium lo.")
             return
+        _free_charged_entry = 0  # v172
         if _fr is not None:
             _free_consume(user_id, total_files)
+            _free_charged_entry = total_files
         # v101 AUTO-DEST: channel source ho (forum group ya clone nahi) to
         # is user ka apna alag channel (ek ID = ek channel) — pehli baar
         # banega, bot auto-admin, dobara wahi reuse hoga. Batch wahi jayega.
@@ -10681,6 +11065,7 @@ async def message_dispatcher(client, message):
                             "src": _src, "is_pub": _is_pub,
                             "start": _start, "end": _end,
                             "total": total_files,
+                            "free_charged": _free_charged_entry,  # v172
                             "only_topic": _st.get("only_topic"),
                             "is_group": _st.get("is_group"),
                             "folder_name": _st.get("folder_name"),
@@ -10723,11 +11108,13 @@ async def message_dispatcher(client, message):
                             range_end=_end, dest_channel=_dest_override,
                             dest_title=(locals().get("_auto_title")
                                         or str(_dest_override)),
-                            mode_label="Extract")
+                            mode_label="Extract",
+                            free_charged=_free_charged_entry)  # v172: dobara quota na kate
             return
         await run_batch(client, user_id, _src, _start, _end, status_msg,
                         public_fast=_is_pub, only_topic=_st.get("only_topic"),
-                        dest_override=_dest_override)
+                        dest_override=_dest_override,
+                        free_charged=_free_charged_entry)  # v172
         return
 
     range_regex = (
@@ -10750,13 +11137,16 @@ async def message_dispatcher(client, message):
                 f"⛔ Free trial me sirf `{_fr}` messages bache hain, tumne `{total}` maange hain.\n"
                 f"Range `{_fr}` tak rakho, ya premium lo.")
             return
+        _fc_link = 0  # v172
         if _fr is not None:
             _free_consume(user_id, total)
+            _fc_link = total
 
         status_msg = await message.reply_text(
             f"Processing `{total}` items…"
         )
-        await run_batch(client, user_id, chat_id, start_id, end_id, status_msg)
+        await run_batch(client, user_id, chat_id, start_id, end_id, status_msg,
+                        free_charged=_fc_link)  # v172
 
 
 
@@ -10795,7 +11185,7 @@ UPDATE_NOTES = (
     "• /mkchannels default DP/bio hata diye — jo DP/bio doge wahi lagegi, skip par koi default nahi\n"
     "• /mkchannels me default DP/bio hata diye — jo DP/bio doge wahi lagegi\n"
 )
-UPDATE_BROADCAST_GAP = float(os.environ.get("UPDATE_BROADCAST_GAP", "1"))
+UPDATE_BROADCAST_GAP = _env_float("UPDATE_BROADCAST_GAP", 1)  # v172
 
 
 def _broadcast_user_ids():
@@ -10917,8 +11307,9 @@ async def main():
               flush=True)
         raise SystemExit(1)
     if not OWNER_ID:
-        print("⚠️ OWNER_ID set nahi hai — open mode chalega. Apni ID "
-              "OWNER_ID me daalna behtar hai.", flush=True)
+        # v172: open mode band — OWNER_ID bina koi allowed nahi hoga
+        print("⚠️ OWNER_ID set nahi hai — bot kisi ko access nahi dega. "
+              "Apni ID @userinfobot se leke OWNER_ID env me daalo.", flush=True)
     if not BACKUP_CHAT_ID:
         print("⚠️ BACKUP_CHAT_ID set nahi hai — bina volume ke redeploy "
               "par sessions/subscriptions ud jayenge.", flush=True)
@@ -10969,7 +11360,7 @@ async def main():
     print("👉 FAIL LOGGING: ON — har failed/skipped msg ID log me reason ke saath aayega", flush=True)
     print("👉 MULTI: cached media session — ExportAuthorization sirf pehli baar per DC, har file par nahi", flush=True)
     print("👉 MODE: sequential delivery + PIPELINED download (N upload + N+1 download)", flush=True)
-    print(f"👉 OWNER_ID: {'set hai' if OWNER_ID else 'not set (open mode)'}", flush=True)  # v167: ID log me nahi
+    print(f"👉 OWNER_ID: {'set hai' if OWNER_ID else 'NOT SET — access band rahega'}", flush=True)  # v172
     print(f"👉 PACING: FAST_GAP={FAST_GAP}s SLOW_GAP={SLOW_GAP}s PRIVATE_GAP={PRIVATE_GAP}s "
           f"FETCH_CHUNK={FETCH_CHUNK}", flush=True)
     print(f"👉 MULTI_DL: {MULTI_PARTS} parts/file (ek file ke parts parallel, order sequential)", flush=True)
