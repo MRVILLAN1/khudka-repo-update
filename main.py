@@ -602,7 +602,14 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # (3) login/premium change par backup upload ka wait hoga;
 # (4) backup file search se milegi (busy group me history 100 se
 # bahar ja sakti thi). Baaki sab v167 jaisa.
-VERSION = "v186"  # v186: progress bar heart wala — ❤️ bhara, 🤍 khali, kul 10, space ke saath
+# v187 STALL FIX (2026-12-21 log: 7 file ke parts ek saath stall):
+# asyncio.gather pehle part ke fail hote hi bahar aa jata tha, baaki
+# part tasks peeche orphan chalti rehti thi — har agli file unke upar
+# aur parts jodti gayi, sessions jam, sab 30s timeout. Ab fail/cancel
+# par saare part tasks cancel karke unka rukna confirm hota hai, phir
+# hi agli file shuru hogi. Timeout retry usi jam session ki jagah
+# dusre pool session se hoga. Upload workers par bhi wahi safai.
+VERSION = "v187"  # v187: stall cascade fix — orphan parts band
 _BOT_START_TIME = time.time()  # v177: /stats uptime ke liye
 ORDER_RETRY_ATTEMPTS = 3  # v174: fail file wahi ruk kar kul itni baar try hogi
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
@@ -3453,8 +3460,19 @@ async def _parallel_save_file(client, orig_save_file, path, file_id=None,
         print(f"[UPLOAD] Parallel upload start: {file_size} bytes, "
               f"{total_parts} parts, {len(sessions)} sessions, "
               f"{_n_workers} workers", flush=True)
-        await asyncio.gather(*[_worker(sessions[i % len(sessions)])
-                               for i in range(_n_workers)])
+        # v187: cancel/fail par upload workers bhi peeche orphan na
+        # chalein — sab cancel karke rukna confirm karo.
+        _up_tasks = [asyncio.create_task(
+            _worker(sessions[i % len(sessions)]))
+            for i in range(_n_workers)]
+        try:
+            await asyncio.gather(*_up_tasks)
+        except BaseException:
+            for _t in _up_tasks:
+                _t.cancel()
+            await asyncio.shield(asyncio.gather(
+                *_up_tasks, return_exceptions=True))
+            raise
         if failures:
             # v177: session/connection wali galti ho to pool evict karo,
             # agli file par fresh session banega. Baaki galti par pool
@@ -3602,9 +3620,12 @@ async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, d
             _sem = asyncio.Semaphore(MULTI_PARTS)  # v166: 12 parts hawa me the, wahi stall ki jad thi
 
             async def _fetch_part(p):
-                    session = pool[p % len(pool)]  # v155 round-robin
                     offset = p * MULTI_CHUNK
                     for attempt in range(4):  # v166
+                        # v187: har retry dusre pool session se — timeout
+                        # wala session jam ho sakta hai, usi par retry
+                        # matlab queue me ek aur request jodna.
+                        session = pool[(p + attempt) % len(pool)]
                         try:
                             # v152: part par 60s timeout — hang hua part
                             # poori wave ko rok deta tha, download ruka
@@ -3632,7 +3653,7 @@ async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, d
                             if attempt == 3:  # v166
                                 raise
                             print(f"[STALL] part {p} msg {msg_id}: 30s "
-                                  f"timeout, usi session se retry "
+                                  f"timeout, dusre session se retry "
                                   f"{attempt + 1}/4", flush=True)
                             if stats is not None:  # v158
                                 stats.activity = ("⚠️ Download ka ek hissa "
@@ -3700,8 +3721,20 @@ async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, d
                     except Exception:
                         pass
 
-            await asyncio.gather(
-                *[_run_part(p) for p in range(n_parts)])
+            # v187: tasks haath me rakho — ek part fail/cancel ho to
+            # baaki sab cancel karke unke rukne ka wait karo. Pehle
+            # gather pehli galti par bahar aa jata tha aur baaki parts
+            # peeche orphan chalti rehti thi (stall cascade ki jad).
+            _part_tasks = [asyncio.create_task(_run_part(p))
+                           for p in range(n_parts)]
+            try:
+                await asyncio.gather(*_part_tasks)
+            except BaseException:
+                for _t in _part_tasks:
+                    _t.cancel()
+                await asyncio.shield(asyncio.gather(
+                    *_part_tasks, return_exceptions=True))
+                raise
         finally:
             f.close()
         if os.path.getsize(dl_path) != file_size:
