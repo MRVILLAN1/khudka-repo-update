@@ -602,7 +602,7 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # (3) login/premium change par backup upload ka wait hoga;
 # (4) backup file search se milegi (busy group me history 100 se
 # bahar ja sakti thi). Baaki sab v167 jaisa.
-VERSION = "v181"  # v181: public group par folder-wise/batch sawal, dedup mode-alag, khali ID dedup-mark band, source access preflight, skip wajah report
+VERSION = "v182"  # v182: group folder direct copy pehle (bulk -> copy/file_id -> transfer -> raw), download aakhri, direct fail wajah card+console
 _BOT_START_TIME = time.time()  # v177: /stats uptime ke liye
 ORDER_RETRY_ATTEMPTS = 3  # v174: fail file wahi ruk kar kul itni baar try hogi
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
@@ -4062,7 +4062,7 @@ async def _botapi_send_to_topic(kind, file_id=None, file_path=None,
 # forum topic me bhejne ke liye raw messages.SendMedia use karna padta hai.
 async def _raw_send_to_topic(client, peer, topic_id, kind, file_id=None,
                              file_path=None, caption="", info=None, thumb=None, prog_msg=None,
-                             stats=None, dm_prog=None):
+                             stats=None, dm_prog=None, err_out=None):  # v182: fail wajah caller ko
     """Topic me media bhejo (raw API, top_msg_id se).
     file_id diya to server-side instant, file_path diya to upload karke.
     Returns True/False."""
@@ -4079,6 +4079,8 @@ async def _raw_send_to_topic(client, peer, topic_id, kind, file_id=None,
                 # v150: profile-photo file_id direct photo ki tarah nahi
                 # jata (PROFILE_PHOTO error aata tha) — fallback
                 # download+upload apne aap chalega.
+                if err_out is not None:  # v182
+                    err_out.append("PROFILE_PHOTO file_id direct nahi jata")
                 return False
             if fid.file_type == FileType.PHOTO:
                 media = raw.types.InputMediaPhoto(
@@ -4147,6 +4149,8 @@ async def _raw_send_to_topic(client, peer, topic_id, kind, file_id=None,
                 except Exception:
                     pass
         else:
+            if err_out is not None:  # v182
+                err_out.append("file_id/file_path dono nahi mile")
             return False
         # Caption _bold_text() se HTML (<b>) me hai — raw API ko tags
         # hatake bold entity deni padti hai, warna tags literal dikhenge.
@@ -4178,6 +4182,8 @@ async def _raw_send_to_topic(client, peer, topic_id, kind, file_id=None,
         return _mid if _mid else True
     except Exception as e:
         print(f"Raw topic send failed: {e}", flush=True)
+        if err_out is not None:  # v182: wajah card par dikhane ke liye
+            err_out.append(f"{type(e).__name__}: {e}")
         return False
 
 
@@ -4356,7 +4362,8 @@ def _note_transfer_block(err, src_chat_id):
 
 
 async def _transfer_fast(client, userbot, dest_chat, group_id, topic_id,
-                         kind, file_id, cap, info):
+                         kind, file_id, cap, info,
+                         dest_thread_id=None, err_out=None):  # v182: dest folder topic + fail wajah
     """v86: TRANSFER FAST PATH wapas (v43 wali bot ki khasiyat, v44 me hati thi).
     Problem: userbot ka fetch kiya file_id BOT use nahi kar sakta (MEDIA_EMPTY),
     isliye har private file download+upload hoti thi (2x time).
@@ -4366,17 +4373,23 @@ async def _transfer_fast(client, userbot, dest_chat, group_id, topic_id,
     jata hai, jisse topic me bhi instant copy hota hai. Returns True/False.
     Fail ho to caller download+upload fallback par jayega — kuch regress nahi hoga."""
     if not BOT_USERNAME or userbot is None:
+        if err_out is not None:  # v182
+            err_out.append("BOT_USERNAME/login account nahi hai")
         return False
     # Protected chat me pehle hi block ho chuka hai to transfer skip karo
     src_chat = getattr(info.get("target_msg"), "chat", None)
     src_chat_id = getattr(src_chat, "id", None)
     if src_chat_id and src_chat_id in _TRANSFER_BLOCKED_CHATS:
+        if err_out is not None:  # v182
+            err_out.append("transfer pehle protected wajah se band hai")
         return False
     # 1) userbot file_id BOT ko PM kare (instant)
     try:
         sent = await _send_by_file_id(userbot, BOT_USERNAME, kind, file_id, cap, info)
     except Exception as e:
         print(f"Transfer send failed ({info['msg_id']}): {e}", flush=True)
+        if err_out is not None:  # v182
+            err_out.append(f"bot ko bhejna fail: {type(e).__name__}: {e}")
         _note_transfer_block(e, src_chat_id)
         return False
     # Bot ke liye transfer chat = userbot wale account ki ID (private chat
@@ -4390,7 +4403,12 @@ async def _transfer_fast(client, userbot, dest_chat, group_id, topic_id,
     tmid = sent.id
     try:
         # 2) bot transfer message ko COPY karke asli destination de (instant)
-        copied = await client.copy_message(dest_chat, peer_uid, tmid)
+        # v182: folder copy me dest topic bhi lagega, warna file General
+        # me jaati thi isliye clone me ye rasta use hi nahi hota tha.
+        _copy_kw182 = ({"message_thread_id": int(dest_thread_id)}
+                       if dest_thread_id else {})
+        copied = await client.copy_message(
+            dest_chat, peer_uid, tmid, **_copy_kw182)
         # 3) topic me bhi — copy se mila BOT ka file_id use karke (instant)
         bot_fid = _sent_file_id(copied, kind)
         if group_id and topic_id and bot_fid:
@@ -4407,6 +4425,8 @@ async def _transfer_fast(client, userbot, dest_chat, group_id, topic_id,
         return getattr(copied, "id", None) or True
     except Exception as e:
         print(f"Transfer copy failed ({info['msg_id']}): {e}", flush=True)
+        if err_out is not None:  # v182
+            err_out.append(f"bot copy fail: {type(e).__name__}: {e}")
         _note_transfer_block(e, src_chat_id)
         return False
     finally:
@@ -7775,6 +7795,120 @@ async def _get_chat_maybe_invite(userbot, src):
         raise
 
 
+async def _folder_direct182(client, userbot, src_chat, dest_chat,
+                            dest_peer, m, info, dest_tid, tname, key,
+                            status_msg, cancel_event, dead_set,
+                            reason_set):
+    """v182: organize/arrange/fbatch me download se pehle saare direct
+    raste (copy -> file_id cached -> transfer -> raw), clone jaisi hi
+    chain. Pehle ye teeno har file seedha download karte the. Saare
+    fail hon to wajah console + ek DM note (folder ki pehli file par)
+    dikhegi, phir caller download karega. Returns id/True/None."""
+    _kind182 = info.get("real_kind") or info.get("kind")
+    _fid182 = info.get("dl_file_id") or info.get("file_id")
+    _cap182 = ""
+    if info.get("caption") and _kind182 not in ("sticker", "video_note"):
+        _cap182 = _clip_caption(_bold_text(info["caption"]))
+    _thread182 = int(dest_tid) if dest_tid and dest_tid != 1 else None
+    _reasons182 = []
+    _protected182 = (
+        "FORWARDS_RESTRICTED", "FORWARD_RESTRICTED", "CHAT_FORWARDS",
+        "RESTRICTED_CONTENT", "CONTENT_RESTRICTED", "PROTECTED_CONTENT",
+        "NO_FORWARDS")
+
+    async def _try182(_name182, _factory182, _err182=None):
+        if _name182 in dead_set:
+            _reasons182.append(f"{_name182}: protected wajah se band hai")
+            return None
+        for _att182 in range(2):
+            if cancel_event is not None and cancel_event.is_set():
+                return None
+            try:
+                _res182 = await _factory182()
+            except FloodWait as _fw182:
+                if _att182 == 0 and await _flood_sleep(
+                        _fw182.value, cancel_event):
+                    continue
+                _reasons182.append(f"{_name182}: FloodWait {_fw182.value}s")
+                return None
+            except Exception as _e182:
+                _txt182 = f"{type(_e182).__name__}: {_e182}"
+                _reasons182.append(f"{_name182}: {_txt182}")
+                if any(_t182 in _txt182.upper() for _t182 in _protected182):
+                    dead_set.add(_name182)
+                return None
+            if _res182:
+                print(f"[FOLDER] v182 direct ({_name182}) copy • ID {m.id} "
+                      f"folder '{tname}'", flush=True)
+                return getattr(_res182, "id", None) or _res182
+            _why182 = "; ".join(_err182) if _err182 else "khali jawab"
+            _reasons182.append(f"{_name182}: {_why182}")
+            if any(_t182 in _why182.upper() for _t182 in _protected182):
+                dead_set.add(_name182)
+            return None
+        return None
+
+    async def _route_copy182():
+        _copy182 = getattr(m, "copy", None)
+        if _copy182 is not None:
+            return await _copy182(
+                dest_chat, caption=_cap182 or None,
+                parse_mode=enums.ParseMode.HTML if _cap182 else None,
+                message_thread_id=_thread182)
+        return await userbot.copy_message(
+            dest_chat, src_chat, m.id, caption=_cap182 or None,
+            parse_mode=enums.ParseMode.HTML if _cap182 else None,
+            message_thread_id=_thread182)
+    _ok182 = await _try182("copy", _route_copy182)
+    if _ok182:
+        return _ok182
+    if not _fid182:
+        _reasons182.append("file_id: message me file_id nahi mila")
+    else:
+        async def _route_cached182():
+            return await userbot.send_cached_media(
+                dest_chat, _fid182, caption=_cap182,
+                parse_mode=enums.ParseMode.HTML if _cap182 else None,
+                message_thread_id=_thread182)
+        _ok182 = await _try182("file_id", _route_cached182)
+        if _ok182:
+            return _ok182
+        if userbot is not client:
+            _terr182 = []
+            async def _route_transfer182():
+                return await _transfer_fast(
+                    client, userbot, dest_chat, None, None,
+                    _kind182, _fid182, _cap182, info,
+                    dest_thread_id=_thread182, err_out=_terr182)
+            _ok182 = await _try182("transfer", _route_transfer182, _terr182)
+            if _ok182:
+                return _ok182
+        _rerr182 = []
+        async def _route_raw182():
+            return await _raw_send_to_topic(
+                userbot, dest_peer, dest_tid, _kind182, file_id=_fid182,
+                caption=info.get("caption") or "", info=info,
+                err_out=_rerr182)
+        _ok182 = await _try182("raw", _route_raw182, _rerr182)
+        if _ok182:
+            return _ok182
+    _full182 = " | ".join(_reasons182)
+    print(f"[FOLDER] v182 direct saare raste fail ID {m.id} folder "
+          f"'{tname}': {_full182} — download chalega (aakhri rasta)",
+          flush=True)
+    if key not in reason_set:
+        reason_set.add(key)
+        _short182 = " | ".join(_r182[:70] for _r182 in _reasons182)
+        await message_reply(
+            status_msg,
+            f"⚠️ **Folder `{tname}` me direct copy nahi hua** "
+            f"(pehli file ID `{m.id}`)\n"
+            f"Wajah: `{_short182}`\n"
+            "Saare direct raste try ho gaye, isliye is folder ki files "
+            "ab **download+upload** se jayengi.")
+    return None
+
+
 async def run_organize(client, uid, src_chat, status_msg):
     """Source group ki history padho -> naam se topic samjho -> folder banao
     (ya pehle wala reuse karo) -> har item ki ek COPY us folder me bhejo.
@@ -7834,6 +7968,11 @@ async def run_organize(client, uid, src_chat, status_msg):
         await safe_edit(status_msg, f"📂 **Topics mile:** `{len(buckets)}`\n"
                         f"Items: `{total}` — folders bana raha hun (copy, delete nahi)...")
         dest_peer = await userbot.resolve_peer(src_chat)
+        _dest182 = src_chat  # v182: organize me dest wahi group hai
+        _direct_dead182 = set()
+        _direct_reason182 = set()
+        _pinned_ids = set()
+        _pinned_n = 0
         copied = failed = skipped = 0
         _failed_ids = []  # v144
         folder_report = []
@@ -7873,14 +8012,11 @@ async def run_organize(client, uid, src_chat, status_msg):
                     skipped += 1
                     continue
                 if info.get("kind") == "too_big":
-                    # v139: 2GB+ par pehle server-side direct copy try
-                    _ok_big = None
-                    if info.get("file_id"):
-                        _ok_big = await _raw_send_to_topic(
-                            userbot, dest_peer, dest_tid,
-                            info.get("real_kind") or "document",
-                            file_id=info["file_id"],
-                            caption=info.get("caption") or "", info=info)
+                    # v139/v182: 2GB+ par saare server-side direct raste
+                    _ok_big = await _folder_direct182(
+                        client, userbot, src_chat, _dest182, dest_peer,
+                        m, info, dest_tid, tname, key, status_msg,
+                        cancel_event, _direct_dead182, _direct_reason182)
                     if _ok_big:
                         copied += 1
                         f_copied += 1
@@ -7897,6 +8033,16 @@ async def run_organize(client, uid, src_chat, status_msg):
                         failed += 1
                         f_failed += 1
                         _failed_ids.append(m.id)  # v144
+                    continue
+                # v182: download aakhri rasta hai — pehle direct chain
+                _ok182 = await _folder_direct182(
+                    client, userbot, src_chat, _dest182, dest_peer,
+                    m, info, dest_tid, tname, key, status_msg,
+                    cancel_event, _direct_dead182, _direct_reason182)
+                if _ok182:
+                    copied += 1
+                    f_copied += 1
+                    await asyncio.sleep(0.3)
                     continue
                 fp = await download_file(userbot, info, None, None, uid, client)
                 if not fp:
@@ -8052,6 +8198,11 @@ async def run_arrange(client, uid, src_chat, dest_chat, status_msg):
         await safe_edit(status_msg, f"📂 **Topics mile:** `{len(buckets)}`\n"
                         f"Items: `{total}` — dest me folders bana raha hun...")
         dest_peer = await userbot.resolve_peer(dest_chat)
+        _dest182 = dest_chat  # v182
+        _direct_dead182 = set()
+        _direct_reason182 = set()
+        _pinned_ids = set()
+        _pinned_n = 0
         copied = failed = skipped = 0
         _failed_ids = []  # v144
         folder_report = []
@@ -8090,14 +8241,11 @@ async def run_arrange(client, uid, src_chat, dest_chat, status_msg):
                     skipped += 1
                     continue
                 if info.get("kind") == "too_big":
-                    # v139: 2GB+ par pehle server-side direct copy try
-                    _ok_big = None
-                    if info.get("file_id"):
-                        _ok_big = await _raw_send_to_topic(
-                            userbot, dest_peer, dest_tid,
-                            info.get("real_kind") or "document",
-                            file_id=info["file_id"],
-                            caption=info.get("caption") or "", info=info)
+                    # v139/v182: 2GB+ par saare server-side direct raste
+                    _ok_big = await _folder_direct182(
+                        client, userbot, src_chat, _dest182, dest_peer,
+                        m, info, dest_tid, tname, key, status_msg,
+                        cancel_event, _direct_dead182, _direct_reason182)
                     if _ok_big:
                         copied += 1
                         f_copied += 1
@@ -8114,6 +8262,16 @@ async def run_arrange(client, uid, src_chat, dest_chat, status_msg):
                         failed += 1
                         f_failed += 1
                         _failed_ids.append(m.id)  # v144
+                    continue
+                # v182: download aakhri rasta hai — pehle direct chain
+                _ok182 = await _folder_direct182(
+                    client, userbot, src_chat, _dest182, dest_peer,
+                    m, info, dest_tid, tname, key, status_msg,
+                    cancel_event, _direct_dead182, _direct_reason182)
+                if _ok182:
+                    copied += 1
+                    f_copied += 1
+                    await asyncio.sleep(0.3)
                     continue
                 fp = await download_file(userbot, info, None, None, uid, client)
                 if not fp:
@@ -8294,6 +8452,9 @@ async def run_fbatch(client, uid, src_chat, dest_chat, status_msg):
         # v95 PIN-COPY: source ke pinned IDs ek baar nikalo.
         _pinned_ids = await _get_pinned_ids(userbot, src_chat)
         _pinned_n = 0
+        _dest182 = dest_chat  # v182
+        _direct_dead182 = set()
+        _direct_reason182 = set()
         copied = failed = skipped = 0
         _failed_ids = []  # v144
         folder_report = []
@@ -8329,14 +8490,11 @@ async def run_fbatch(client, uid, src_chat, dest_chat, status_msg):
                     skipped += 1
                     continue
                 if info.get("kind") == "too_big":
-                    # v139: 2GB+ par pehle server-side direct copy try
-                    _ok_big = None
-                    if info.get("file_id"):
-                        _ok_big = await _raw_send_to_topic(
-                            userbot, dest_peer, dest_tid,
-                            info.get("real_kind") or "document",
-                            file_id=info["file_id"],
-                            caption=info.get("caption") or "", info=info)
+                    # v139/v182: 2GB+ par saare server-side direct raste
+                    _ok_big = await _folder_direct182(
+                        client, userbot, src_chat, _dest182, dest_peer,
+                        m, info, dest_tid, tname, key, status_msg,
+                        cancel_event, _direct_dead182, _direct_reason182)
                     if _ok_big:
                         copied += 1
                         f_copied += 1
@@ -8370,6 +8528,21 @@ async def run_fbatch(client, uid, src_chat, dest_chat, status_msg):
                         failed += 1
                         f_failed += 1
                         _failed_ids.append(m.id)  # v144
+                    continue
+                # v182: download aakhri rasta hai — pehle direct chain
+                _ok182 = await _folder_direct182(
+                    client, userbot, src_chat, _dest182, dest_peer,
+                    m, info, dest_tid, tname, key, status_msg,
+                    cancel_event, _direct_dead182, _direct_reason182)
+                if _ok182:
+                    copied += 1
+                    f_copied += 1
+                    _sent_id = _ok182 if isinstance(_ok182, int) else None
+                    if m.id in _pinned_ids and _sent_id:
+                        if await _pin_delivered(
+                                userbot, client, _dest182, _sent_id):
+                            _pinned_n += 1
+                    await asyncio.sleep(0.3)
                     continue
                 prog_msg = None
                 try:
@@ -8828,14 +9001,21 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
     _src_public173 = _public_no_login180  # v173/v180: public = fast forward
     _src_fwd179 = src_chat  # v179
     _fwd_blocked179 = False  # v179: protected source par bulk baar-baar try nahi
+    _direct_dead182 = set()  # v182: protected wajah se band direct raste (bulk alag hai)
+    _direct_reason_folders182 = set()  # v182: jin folders ki direct-fail wajah card par dikha di
+    _bulk_skip_folders182 = set()  # v182: bulk skip ki wajah ek baar per folder
     _free_charged_clone = free_charged  # v172: caller pehle kaat chuka ho to
     try:
         try:
             src = await userbot.get_chat(src_chat)
             src_title = getattr(src, "title", None) or str(src_chat)
             # v179: usernames list wala public group bhi public hai
-            _src_public173 = bool(getattr(src, "username", None)
-                                  or getattr(src, "usernames", None))
+            # v182: bina-login public pehchan pehle ho chuki ho to use
+            # get_chat ke username na milne par ulta private mat mano —
+            # warna bulk forward chup-chaap skip hokar download chal
+            # padta tha. Username input bhi public ka saboot hai.
+            _src_public173 = bool(
+                _public_no_login180 or _chat_is_public180(src, src_chat))
             _src_fwd179 = getattr(src, "id", None) or src_chat  # v179: forward numeric peer se
         except Exception as e:
             if _public_no_login180:
@@ -9198,6 +9378,187 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
         async def _copy_buckets(_buckets, _ordered):
             nonlocal copied, failed, skipped, _pinned_n, _dprog, _dmprog, _fwd_blocked179, _clone_skip_empty181, _clone_skip_dup181  # v179/v181
 
+            async def _clone_direct182(_cur_m, m, info, dest_tid, fname, key):
+                """v182: folder copy me download se pehle SAARE direct
+                raste, channel wale order me:
+                1) copy_message (file_id cached-media, dest topic me)
+                2) send_cached_media (file_id direct, dest topic me)
+                3) transfer (userbot -> bot PM -> bot copy dest topic me)
+                4) raw InputMedia file_id (purana rasta)
+                Bulk forward folder level par isse pehle ho chuka hota hai.
+                Source protected ho tab bhi ye raste pehle try honge —
+                pehle se maan kar download par nahi jayenge. Koi rasta
+                protected wajah se fail ho to wahi rasta baaki files par
+                baar-baar try nahi hoga, lekin baaki raste chalenge.
+                Saare fail hon to wajah console + card + ek DM note me
+                (har folder ki pehli aisi file par) saaf dikhegi, phir
+                caller download+upload karega (aakhri rasta).
+                Returns sent_id/True ya None."""
+                _kind182 = info.get("real_kind") or info.get("kind")
+                _fid182 = info.get("dl_file_id") or info.get("file_id")
+                _cap182 = ""
+                if info.get("caption") and _kind182 not in (
+                        "sticker", "video_note"):
+                    _cap182 = _clip_caption(_bold_text(info["caption"]))
+                _thread182 = (int(dest_tid)
+                              if dest_tid and dest_tid != 1 else None)
+                _reasons182 = []
+                _protected182 = (
+                    "FORWARDS_RESTRICTED", "FORWARD_RESTRICTED",
+                    "CHAT_FORWARDS", "RESTRICTED_CONTENT",
+                    "CONTENT_RESTRICTED", "PROTECTED_CONTENT",
+                    "NO_FORWARDS")
+
+                async def _try182(_name182, _factory182, _err182=None):
+                    if _name182 in _direct_dead182:
+                        _reasons182.append(
+                            f"{_name182}: protected wajah se band hai")
+                        return None
+                    for _att182 in range(2):
+                        if cancel_event.is_set():
+                            return None
+                        try:
+                            _res182 = await _factory182()
+                        except FloodWait as _fw182:
+                            # v182: FloodWait par download par mat giro —
+                            # wait karke wahi direct rasta dobara try karo
+                            _gap_flood(uid)
+                            _set_activity(
+                                _cstats,
+                                f"⏳ FloodWait {_fw182.value}s — direct "
+                                f"copy ({_name182}) ruka hai")
+                            await _update_batch_status(
+                                status_msg, _cstats, force=True,
+                                title="FOLDER COPY", skip_folder=True)
+                            if _att182 == 0 and await _flood_sleep(
+                                    _fw182.value, cancel_event,
+                                    stats=_cstats):
+                                continue
+                            _reasons182.append(
+                                f"{_name182}: FloodWait {_fw182.value}s")
+                            return None
+                        except Exception as _e182:
+                            _txt182 = f"{type(_e182).__name__}: {_e182}"
+                            _reasons182.append(f"{_name182}: {_txt182}")
+                            if any(_t182 in _txt182.upper()
+                                   for _t182 in _protected182):
+                                _direct_dead182.add(_name182)
+                                print(f"[CLONE] v182 direct rasta "
+                                      f"'{_name182}' protected wajah se "
+                                      f"band: {_txt182}", flush=True)
+                            return None
+                        if _res182:
+                            info["delivered_fast"] = True
+                            print(f"[CLONE] v182 direct ({_name182}) "
+                                  f"copy • ID {m.id} folder '{fname}'",
+                                  flush=True)
+                            _set_activity(
+                                _cstats,
+                                f"⚡ Direct copy ho gaya ({_name182})")
+                            return (getattr(_res182, "id", None)
+                                    or _res182)
+                        _why182 = ("; ".join(_err182)
+                                   if _err182 else "khali jawab")
+                        _reasons182.append(f"{_name182}: {_why182}")
+                        if any(_t182 in _why182.upper()
+                               for _t182 in _protected182):
+                            _direct_dead182.add(_name182)
+                        return None
+                    return None
+
+                # 1) copy_message — channel wala file_id cached-media rasta
+                async def _route_copy182():
+                    _copy182 = getattr(_cur_m, "copy", None)
+                    if _copy182 is not None:
+                        return await _copy182(
+                            dest_id,
+                            caption=_cap182 or None,
+                            parse_mode=(enums.ParseMode.HTML
+                                        if _cap182 else None),
+                            message_thread_id=_thread182)
+                    return await userbot.copy_message(
+                        dest_id, src_chat, m.id,
+                        caption=_cap182 or None,
+                        parse_mode=(enums.ParseMode.HTML
+                                    if _cap182 else None),
+                        message_thread_id=_thread182)
+                _ok182 = await _try182("copy", _route_copy182)
+                if _ok182:
+                    return _ok182
+                if not _fid182:
+                    _reasons182.append("file_id: message me file_id nahi mila")
+                else:
+                    # 2) file_id direct send (cached media, dest topic me)
+                    async def _route_cached182():
+                        return await userbot.send_cached_media(
+                            dest_id, _fid182, caption=_cap182,
+                            parse_mode=(enums.ParseMode.HTML
+                                        if _cap182 else None),
+                            message_thread_id=_thread182)
+                    _ok182 = await _try182("file_id", _route_cached182)
+                    if _ok182:
+                        return _ok182
+                    # 3) transfer — bot dest topic me copy karega
+                    if userbot is not client:
+                        _terr182 = []
+                        async def _route_transfer182():
+                            return await _transfer_fast(
+                                client, userbot, dest_id, None, None,
+                                _kind182, _fid182, _cap182, info,
+                                dest_thread_id=_thread182,
+                                err_out=_terr182)
+                        _ok182 = await _try182(
+                            "transfer", _route_transfer182, _terr182)
+                        if _ok182:
+                            return _ok182
+                    # 4) raw media direct (purana rasta, ab aakhri direct)
+                    _rerr182 = []
+                    async def _route_raw182():
+                        return await _raw_send_to_topic(
+                            userbot, dest_peer, dest_tid, _kind182,
+                            file_id=_fid182,
+                            caption=info.get("caption") or "", info=info,
+                            prog_msg=_dprog, stats=_cstats, dm_prog=None,
+                            err_out=_rerr182)
+                    _ok182 = await _try182("raw", _route_raw182, _rerr182)
+                    if _ok182:
+                        return _ok182
+                # Saare direct raste fail — wajah chup-chaap nahi rahegi
+                _full182 = " | ".join(_reasons182)
+                print(f"[CLONE] v182 direct saare raste fail ID {m.id} "
+                      f"folder '{fname}': {_full182} — download+upload "
+                      "chalega (aakhri rasta)", flush=True)
+                if key not in _direct_reason_folders182:
+                    _direct_reason_folders182.add(key)
+                    _short182 = " | ".join(
+                        _r182[:70] for _r182 in _reasons182)
+                    _set_activity(
+                        _cstats,
+                        f"⚠️ Folder '{fname}' direct fail: {_short182} "
+                        "— download se copy hoga")
+                    _cstats.done = copied + failed + skipped
+                    _cstats.ok, _cstats.fail, _cstats.skipped = (
+                        copied, failed, skipped)
+                    await _update_batch_status(
+                        status_msg, _cstats, force=True,
+                        title="FOLDER COPY", skip_folder=True)
+                    await message_reply(
+                        status_msg,
+                        f"⚠️ **Folder `{fname}` me direct copy nahi hua** "
+                        f"(pehli file ID `{m.id}`)\n"
+                        f"Wajah: `{_short182}`\n"
+                        "Bulk forward + copy/file_id + transfer + raw — "
+                        "saare direct raste try ho gaye, isliye is folder "
+                        "ki files ab **download+upload** se jayengi. "
+                        "Source protected (Restrict Saving ON) ho to "
+                        "Telegram direct copy rok deta hai, tab download "
+                        "hi ek rasta hai.")
+                else:
+                    _set_activity(
+                        _cstats,
+                        "📥 Direct nahi hua, download chal raha hai...")
+                return None
+
             async def _copy_one_clone174(m, dest_tid, fname, key):
                 """v174: ek file apni numberwise jagah par hi jayegi.
                 Fail ho to wahi ruk kar limited retry; aakhir me ghusa
@@ -9257,18 +9618,13 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
                                 f"({_try174}/{ORDER_RETRY_ATTEMPTS})")
                         ok = None
                         _fid = info.get("dl_file_id") or info.get("file_id")
-                        if _fid:
-                            ok = await _raw_send_to_topic(
-                                userbot, dest_peer, dest_tid, info["kind"],
-                                file_id=_fid,
-                                caption=info.get("caption") or "", info=info,
-                                prog_msg=_dprog, stats=_cstats, dm_prog=None)
-                            if ok:
-                                print(f"[CLONE] direct (file_id) copy • ID {m.id}", flush=True)
-                                _set_activity(_cstats, "⚡ Direct copy ho gaya")
-                            else:
-                                print(f"[CLONE] direct fail ID {m.id}, download+upload chalega", flush=True)
-                                _set_activity(_cstats, "📥 Direct nahi hua, download chal raha hai...")
+                        # v182: pehle sirf ek raw file_id try hota tha,
+                        # fail hote hi download — channel wale copy/
+                        # cached-media/transfer raste clone me the hi
+                        # nahi. Ab poori direct chain pehle chalegi,
+                        # download sabse aakhri rasta hai.
+                        ok = await _clone_direct182(
+                            _cur_m, m, info, dest_tid, fname, key)
                         if not ok:
                             if info.get("kind") == "too_big":
                                 raise RuntimeError("bahut badi file, direct bhi nahi gayi")
@@ -9295,7 +9651,8 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
                         if m.id in _pinned_ids and _sent_id:
                             if await _pin_delivered(userbot, client, dest_id, _sent_id):
                                 _pinned_n += 1
-                        return "ok", (0.3 if _fid and ok else 1.0)
+                        return "ok", (0.3 if info.get("delivered_fast")
+                                      else 1.0)  # v182: direct par chhota gap
                     except Exception as _copy_e174:
                         if info.get("tmpdir"):
                             shutil.rmtree(info["tmpdir"], ignore_errors=True)
@@ -9354,6 +9711,24 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
                 # bilkul nahi. Fail/partial/FloodWait par baaki files neeche
                 # wale direct-first + download raste se jayengi, kaam atkega nahi.
                 _bulk_done173 = set()
+                if (not _src_public173 or _fwd_blocked179) \
+                        and key not in _bulk_skip_folders182:
+                    # v182: bulk kyun skip hua, wajah saaf — per-file
+                    # direct chain phir bhi pehle chalegi, download aakhri hai
+                    _bulk_skip_folders182.add(key)
+                    _bwhy182 = ("source protected hai, bulk forward band hai"
+                                if _fwd_blocked179 else
+                                "source public nahi pehchana gaya")
+                    print(f"[CLONE] v182 bulk forward skip folder "
+                          f"'{fname}': {_bwhy182} — per-file direct "
+                          "chain chalegi", flush=True)
+                    _set_activity(
+                        _cstats,
+                        f"⚠️ Folder '{fname}' bulk forward skip "
+                        f"({_bwhy182}) — file_id direct try hoga")
+                    await _update_batch_status(
+                        status_msg, _cstats, force=True,
+                        title="FOLDER COPY", skip_folder=True)
                 if _src_public173 and not _fwd_blocked179 and not cancel_event.is_set():  # v179
                     _s173 = get_settings(uid)
                     _plain173 = not any([
@@ -9366,6 +9741,21 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
                          if (m.media or m.text)
                          and not _dedup_seen(_dedup_k, m.id)],
                         key=lambda _mm: _mm.id)  # v174: numberwise forward
+                    if not _plain173 and _elig173 \
+                            and key not in _bulk_skip_folders182:
+                        # v182: settings lagi hon to bulk forward caption
+                        # badal nahi sakta, isliye skip — wajah saaf dikhe
+                        _bulk_skip_folders182.add(key)
+                        print(f"[CLONE] v182 bulk forward skip folder "
+                              f"'{fname}': settings lagi hain — per-file "
+                              "direct chain chalegi", flush=True)
+                        _set_activity(
+                            _cstats,
+                            f"⚠️ Folder '{fname}' bulk skip (settings "
+                            "lagi hain) — file_id direct try hoga")
+                        await _update_batch_status(
+                            status_msg, _cstats, force=True,
+                            title="FOLDER COPY", skip_folder=True)
                     if _plain173 and len(_elig173) >= 1:  # v179: 1 file bhi direct forward, ek-ek card wala slow rasta nahi
                         _fwd_kw173 = {}
                         if dest_tid and dest_tid != 1:
@@ -9400,12 +9790,23 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
                                 # nahi hoga, seedha direct/download chalega.
                                 _be_txt179 = f"{type(_be).__name__}: {_be}"
                                 print(f"[CLONE] v179 public fast forward fail folder '{fname}': {_be_txt179} — ek-ek direct/download rasta chalega", flush=True)
-                                if any(_k179 in str(_be).upper() for _k179 in
-                                       ("FORWARD", "RESTRICT", "PROTECT")):
+                                # v182: sirf asli protected error par bulk
+                                # band karo — pehle "FORWARD" shabd wali
+                                # har galti protected maan li jati thi.
+                                # Bulk band hone par bhi file_id direct
+                                # raste pehle try honge, download aakhri hai.
+                                if any(_k182 in str(_be).upper() for _k182 in
+                                       ("FORWARDS_RESTRICTED",
+                                        "FORWARD_RESTRICTED",
+                                        "CHAT_FORWARDS",
+                                        "RESTRICTED_CONTENT",
+                                        "CONTENT_RESTRICTED",
+                                        "PROTECTED_CONTENT",
+                                        "NO_FORWARDS")):
                                     _fwd_blocked179 = True
-                                    _set_activity(_cstats, "🔒 Source protected hai — direct forward band hai, download se copy hoga")
+                                    _set_activity(_cstats, f"🔒 Bulk forward band hai ({_be_txt179[:70]}) — file_id direct try hoga, fail par download")
                                 else:
-                                    _set_activity(_cstats, f"⚠️ Direct forward fail ({_be_txt179[:80]}) — ek-ek rasta chal raha hai")
+                                    _set_activity(_cstats, f"⚠️ Bulk forward fail ({_be_txt179[:80]}) — file_id direct try hoga")
                                 _cstats.done = copied + failed + skipped
                                 _cstats.ok, _cstats.fail, _cstats.skipped = copied, failed, skipped
                                 await _update_batch_status(
