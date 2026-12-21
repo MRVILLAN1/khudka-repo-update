@@ -602,7 +602,7 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # (3) login/premium change par backup upload ka wait hoga;
 # (4) backup file search se milegi (busy group me history 100 se
 # bahar ja sakti thi). Baaki sab v167 jaisa.
-VERSION = "v182"  # v182: group folder direct copy pehle (bulk -> copy/file_id -> transfer -> raw), download aakhri, direct fail wajah card+console
+VERSION = "v186"  # v186: progress bar heart wala — ❤️ bhara, 🤍 khali, kul 10, space ke saath
 _BOT_START_TIME = time.time()  # v177: /stats uptime ke liye
 ORDER_RETRY_ATTEMPTS = 3  # v174: fail file wahi ruk kar kul itni baar try hogi
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
@@ -2102,18 +2102,26 @@ def time_formatter(milliseconds: int) -> str:
     return ", ".join(parts) if parts else "0s"
 
 
-def _circle_bar(pct):
-    """v177: circle wala progress bar — ● bhara gola, ◐ aadha gola
-    (beech wala hissa aadha se zyada bhara ho to), ○ khali gola.
-    Kul 10 gole, % saath me card par alag se dikhta hai."""
+def _heart_bar(pct):
+    """v186: heart wala progress bar — ❤️ bhara, 🤍 khali, kul 10,
+    beech me space (user ke chune design jaisa). 60% par 6 heart."""
     pct = max(0.0, min(100.0, float(pct or 0)))
-    full = int(pct // 10)
-    half = 1 if (full < 10 and (pct - full * 10) >= 5) else 0
-    return "●" * full + "◐" * half + "○" * (10 - full - half)
+    full = 10 if pct >= 100 else min(9, int(pct // 10))
+    return " ".join(["❤️"] * full + ["🤍"] * (10 - full))
 
 
-def get_progress_bar(percentage):  # v177: circle bar
-    return _circle_bar(percentage)
+def _red_bar(pct):
+    # v186: purana naam sirf compatibility ke liye — ab heart bar hai
+    return _heart_bar(pct)
+
+
+def _circle_bar(pct):
+    # v186: purana naam sirf compatibility ke liye — ab heart bar hai
+    return _heart_bar(pct)
+
+
+def get_progress_bar(percentage):  # v186: heart ❤️ bar
+    return _heart_bar(percentage)
 
 
 async def safe_edit(msg, text, reply_markup=None):
@@ -2279,15 +2287,17 @@ def _control_kb(uid, skip_folder=False):
     return InlineKeyboardMarkup(_rows)
 
 
-# v175: Royal Gold premium card style (user ne style 1 chuna) —
-# 👑 MR. VILLAIN 2.0 header (v177: box card, circle bar ●◐○)
-# uploading bar, bold unicode font.
+# v185: user wala progress design — brand MR. VILLAIN, ek laal
+# ❤️ bar, tree block (╭━━━━❰ᴘʀᴏɢʀᴇss ʙᴀʀ❱━➣ ... ╰━━━➣),
+# sab text bold (global bold wrap + unicode bold header).
+_TREE_TOP = "╭━━━━❰ᴘʀᴏɢʀᴇss ʙᴀʀ❱━➣"
+_TREE_TOP_BOT = "╭━━━━❰ᴠɪʟʟᴀɪɴ ʙᴏᴛ❱━➣"
+_TREE_BOT = "╰━━━━━━━━━━━━━━━➣"
 _RG_BOLD = str.maketrans(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
     "".join(chr(c) for c in range(0x1D5D4, 0x1D5EE))
     + "".join(chr(c) for c in range(0x1D5EE, 0x1D608))
     + "".join(chr(c) for c in range(0x1D7EC, 0x1D7F6)))
-_RG_DIV = "━" * 20
 
 
 def _rg(s):
@@ -2296,24 +2306,19 @@ def _rg(s):
 
 
 def _rg_header():
-    """v175: har premium card ke upar wala Royal Gold header."""
-    return [
-        "╭──────────────────────╮",
-        f"│  👑 {_rg('MR. VILLAIN 2.0')}  │",
-        f"│  💎 {_rg('PREMIUM BOT')} 💎  │",
-        "╰──────────────────────╯",
-        f"   {_rg('SILENT MOVES. BIG DREAMS.')}",
-    ]
+    """v185: card ke upar wala brand header."""
+    return ["😈 " + _rg("MR. VILLAIN 2.0")]
 
 
 def _rg_bar(pct, block=None):
-    """v177: circle bar ●◐○ (box interface). block wala purana
-    rang argument ab use nahi hota."""
-    return _circle_bar(pct)
+    """v186: heart ❤️ bar. block wala purana rang argument
+    ab use nahi hota."""
+    return _heart_bar(pct)
 
 
-def _rg_name(name, limit=44):
-    """v175: file/folder naam card par safe (markdown na toote)."""
+def _rg_name(name, limit=28):
+    """v184: file/folder naam card par safe aur chhota — lamba
+    naam kaat kar dikhega, design nahi todega."""
     safe = str(name or "file").replace("`", "'").replace("\n", " ")
     if len(safe) > limit:
         safe = safe[:limit - 3] + "..."
@@ -2366,128 +2371,170 @@ def _md_escape(text):
 
 
 def _box_lines(title, body_lines):
-    """v177: box wala interface — ╭─╮ │ ... ╰─╯, header me apna brand."""
-    lines = [
-        "╭──────────────────╮",
-        f"│ 👑 **__MR. VILLAIN 2.0 ⚡ {title}__**",
-        "├──────────",
-    ]
-    lines += [f"│ {ln}" if ln else "│" for ln in body_lines]
-    lines += [
-        "╰──────────────────╯",
-        "**__Powered by MR. VILLAIN__**",
-    ]
+    """v185: welcome/completion/stats jaise card bhi user wale
+    tree design me — brand upar, phir ╭━━━━❰ᴠɪʟʟᴀɪɴ ʙᴏᴛ❱━➣
+    block ke andar ┣⪼ wali lines. Sab text bold (global bold
+    wrap poore message par bold lagata hai)."""
+    _t = (title or "").strip()
+    lines = ["😈 " + _rg("MR. VILLAIN 2.0")]
+    if _t and _t.lower() not in ("uploader", "pro turbo transfer"):
+        lines.append("⚡ " + _rg(_t.upper()))
+    lines.append(_TREE_TOP_BOT)
+    for _raw in body_lines or []:
+        if _raw is None:
+            continue
+        for _sub in str(_raw).split("\n"):
+            if not _sub.strip():
+                continue  # v185: khaali line tree me nahi dikhegi
+            lines.append(f"┣⪼ {_sub}")
+    lines.append(_TREE_BOT)
     return "\n".join(lines)
 
 
-def _transfer_box_lines(label, icon, fname, done_b, total_b, speed_b):
-    """v177: ek transfer (download/upload) ki box lines — circle bar ●◐○,
-    Progress %, Done MB, Speed Mbps, ETA min."""
-    if not total_b:
-        return []
-    done_b = max(0, min(done_b or 0, total_b))
-    left_b = max(total_b - done_b, 0)
-    pct = done_b * 100 / total_b
-    speed_b = speed_b or 0
-    eta_min = (left_b / speed_b / 60) if speed_b > 0 else 0
-    out = []
-    if fname:
-        out.append(f"🎬 {_rg_name(fname)}")
-    out += [
-        f"**__{icon} {label}__**",
-        _rg_bar(pct),
-        f"**__Progress:__** {pct:.2f}%",
-        f"**__Done:__** {done_b / 1048576:.2f} MB / {total_b / 1048576:.2f} MB",
-        f"**__Speed:__** {speed_b * 8 / 1048576:.2f} Mbps "
-        f"({speed_b / 1048576:.2f} MB/s)",
-        f"**__ETA:__** {eta_min:.2f} min",
+def _card_name(name, limit=28):
+    """v185: folder/file naam card par safe aur chhota — lamba
+    naam kaat kar dikhega, design nahi todega."""
+    safe = str(name or "—").replace("`", "'").replace("\n", " ").strip()
+    if len(safe) > limit:
+        safe = safe[:limit - 3] + "..."
+    return _md_escape(safe)
+
+
+def _card_size(size_b):
+    """v185: size user ke design jaisa — 323.0 MB | 1.17 GB."""
+    size_b = max(float(size_b or 0), 0.0)
+    if size_b >= 1073741824:
+        return f"{size_b / 1073741824:.2f} GB"
+    if size_b >= 1048576:
+        return f"{size_b / 1048576:.1f} MB"
+    if size_b >= 1024:
+        return f"{size_b / 1024:.1f} KB"
+    return f"{int(size_b)} B"
+
+
+def _progress_card_text(op, icon, folder, fname, done_b, total_b,
+                        speed_b, stats=None, extra_lines=None,
+                        size_text=None, eta_text=None):
+    """v185: user wala progress card — brand apna (MR. VILLAIN),
+    ek hi heart ❤️ bar space ke saath, tree block ke andar
+    folder/file/size/%/speed/time, aur aakhir me kitna ho gaya
+    kitna bacha hai wali line. Sab text bold."""
+    total_b = max(float(total_b or 0), 0.0)
+    done_b = max(0.0, min(float(done_b or 0), total_b)) if total_b else 0.0
+    pct = (done_b * 100 / total_b) if total_b else 0.0
+    speed_b = float(speed_b or 0)
+    if eta_text is None:
+        _left_b = max(total_b - done_b, 0)
+        eta_text = (time_formatter(int(_left_b / speed_b) * 1000)
+                    if speed_b > 0 else ("0s" if _left_b == 0 else "—"))
+    if size_text is None:
+        size_text = f"{_card_size(done_b)} | {_card_size(total_b)}"
+    lines = [
+        "😈 " + _rg("MR. VILLAIN 2.0"),
+        f"{icon} " + _rg(op),
+        "",
+        _red_bar(pct),
+        _TREE_TOP,
     ]
-    return out
+    if folder:
+        lines.append(f"┣⪼ 📂 : {_card_name(folder)}")
+    lines += [
+        f"┣⪼ 🎬 : {_card_name(fname)}",
+        f"┣⪼ 🗂️ : {size_text}",
+        f"┣⪼ ⏳️ : {pct:.2f}%",
+        f"┣⪼ 🚀 : {speed_b / 1048576:.2f} MB/s",
+        f"┣⪼ ⏱️ : {eta_text}",
+    ]
+    for _extra in extra_lines or []:
+        if _extra:
+            lines.append(f"┣⪼ {_extra}")
+    if stats is not None and getattr(stats, "total", 0):
+        _bacha = max(int(stats.total) - int(stats.done), 0)
+        lines.append(f"┣⪼ ✅ : {int(stats.ok)} ho gaya | {_bacha} bacha hai")
+    lines.append(_TREE_BOT)
+    return "\n".join(lines)
 
 
 def _status_card_text(stats, title="PRO TURBO TRANSFER"):
-    """v177: box wala pinned status card — circle bar ●◐○, Downloading aur
-    Uploading alag-alag, live speed/ETA, ok/fail/skip counts.
-    Batch aur clone dono yahi use karte hain."""
+    """v185: pinned status card user wale design me — sirf EK
+    heart ❤️ bar (chal raha download ya upload), live speed/
+    baki time, aur ho gaya/bacha line. Batch aur clone dono
+    yahi use karte hain."""
     now = time.time()
     done, ok, fail, total = stats.done, stats.ok, stats.fail, stats.total
     skipped = getattr(stats, "skipped", 0)
     elapsed = max(now - stats.start, 1)
-    pct = (done * 100 / total) if total > 0 else 0
     remaining = max(total - done, 0)
     per_file = elapsed / max(done, 1)
     eta_str = time_formatter(int(remaining * per_file) * 1000) if done > 0 else "—"
-    body = []
-    _act = getattr(stats, "activity", "") or ""
-    if _act:
-        body.append(f"🔴 **__LIVE:__** {_md_escape(_act)}")
-    if getattr(stats, "folder", ""):
-        body.append(f"📂 {_rg_name(stats.folder)}")
-    _cur_file = getattr(stats, "ul_file", "") or getattr(stats, "dl_file", "")
-    if _cur_file:
-        body.append(f"🎬 {_rg_name(_cur_file)}")
 
     _dl_total = getattr(stats, "dl_total", 0) or 0
     _ul_total = getattr(stats, "ul_total", 0) or 0
+    _dl_done = getattr(stats, "dl_done", 0) or 0
+    _ul_done = getattr(stats, "ul_done", 0) or 0
     _dl_age = now - (getattr(stats, "dl_updated", 0) or 0)
     _ul_age = now - (getattr(stats, "ul_updated", 0) or 0)
-    # Chal raha download hamesha dikhe. Khatam download upload ke
-    # dauraan bhi dikhe (wahi file), par purana stale bar na atke.
-    _show_dl = bool(_dl_total and (
-        (getattr(stats, "dl_done", 0) or 0) < _dl_total
-        or _dl_age <= 20
-        or (_ul_total and _ul_age <= 20
-            and getattr(stats, "dl_file", "") == getattr(stats, "ul_file", ""))))
-    _show_ul = bool(_ul_total and (
-        (getattr(stats, "ul_done", 0) or 0) < _ul_total or _ul_age <= 20))
-    sections = []
-    if _show_dl:
-        sections.append(_transfer_box_lines(
-            "Downloading", "📥",
-            "" if getattr(stats, "dl_file", "") == _cur_file
-            else getattr(stats, "dl_file", ""),
-            getattr(stats, "dl_done", 0), _dl_total,
-            getattr(stats, "dl_speed", 0)))
-    if _show_ul:
-        sections.append(_transfer_box_lines(
-            "Uploading", "📤",
-            "" if getattr(stats, "ul_file", "") == _cur_file
-            else getattr(stats, "ul_file", ""),
-            getattr(stats, "ul_done", 0), _ul_total,
-            getattr(stats, "ul_speed", 0)))
-    if not sections and getattr(stats, "cur_total", 0):
+    # v185: card par sirf EK progress bar — jo kaam chal raha hai
+    # usi ka. Upload chal raha ho to wahi dikhega (peeche prefetch
+    # download ka alag bar nahi), warna downloading ka bar.
+    _ul_active = bool(_ul_total and _ul_done < _ul_total and _ul_age <= 20)
+    _dl_active = bool(_dl_total and _dl_done < _dl_total and _dl_age <= 20)
+    _extra = []
+    if fail or skipped:
+        _extra.append(f"❌ : {fail} fail | {skipped} skip")
+    _act = getattr(stats, "activity", "") or ""
+    _act_short = _act if len(_act) <= 34 else _act[:31] + "..."
+    # Activity line tabhi, jab rukawat wali baat ho
+    # (FloodWait/wait/skip) — warna bar ke saath dohra nahi dikhega.
+    if _act and any(_k in _act for _k in ("FloodWait", "wait", "Skip",
+                                          "skip", "ruka", "⏸", "⚠️",
+                                          "🔒", "🔁")):
+        _extra.append(f"🔴 : {_md_escape(_act_short)}")
+    _folder = getattr(stats, "folder", "")
+    if _ul_active or (_ul_total and _ul_age <= 20 and not _dl_active):
+        return _progress_card_text(
+            "UPLOADING", "📤", _folder, getattr(stats, "ul_file", ""),
+            _ul_done, _ul_total, getattr(stats, "ul_speed", 0),
+            stats=stats, extra_lines=_extra)
+    if _dl_active or (_dl_total and _dl_age <= 20):
+        return _progress_card_text(
+            "DOWNLOADING", "📥", _folder, getattr(stats, "dl_file", ""),
+            _dl_done, _dl_total, getattr(stats, "dl_speed", 0),
+            stats=stats, extra_lines=_extra)
+    if getattr(stats, "cur_total", 0):
         _is_dl = "Download" in (stats.cur_op or "")
-        sections.append(_transfer_box_lines(
-            "Downloading" if _is_dl else "Uploading",
-            "📥" if _is_dl else "📤", "",
-            stats.cur_done, stats.cur_total, stats.cur_speed or 0))
-    for sec in sections:
-        if sec:
-            body += [""] + sec
-    body += [
-        "",
-        "**__📊 Poora Kaam__**",
-        _rg_bar(pct),
-        f"**__Progress:__** {pct:.2f}%",
-        f"**__Files:__** {done}/{total}  ✅ {ok}  ❌ {fail}  ⏭ {skipped}",
-        f"**__Bachi files:__** {remaining} • **__Total ETA:__** "
-        f"{('~' + eta_str) if eta_str != '—' else '—'}",
-        f"**__Chala time:__** {time_formatter(int(elapsed) * 1000)}",
-    ]
-    return _box_lines(title, body)
+        return _progress_card_text(
+            "DOWNLOADING" if _is_dl else "UPLOADING",
+            "📥" if _is_dl else "📤", _folder,
+            getattr(stats, "ul_file", "") or getattr(stats, "dl_file", ""),
+            stats.cur_done, stats.cur_total, stats.cur_speed or 0,
+            stats=stats, extra_lines=_extra)
+    # v185: transfer na chal raha ho (scan/direct copy) tab bhi
+    # ek hi bar — poore kaam ka %, size ki jagah files ka hisaab.
+    return _progress_card_text(
+        "WORKING", "⚡", _folder,
+        _act_short if (_act and len(_act) <= 34) else (_act[:31] + "..." if _act else "—"),
+        done, total, 0, stats=stats, extra_lines=_extra,
+        size_text=f"{done} files | {total} files",
+        eta_text=("~" + eta_str) if eta_str != "—" else "—")
 
 
 def _completion_text(stats, title="Transfer Complete!"):
-    """v177: box wali completion report — kitni gayi, kitni
-    fail/skip, total time, reh gayi file IDs."""
+    """v185: completion report bhi user wale design me — full
+    laal bar, tree block ke andar total/ho gaya/bacha/fail/skip/
+    time, skip ki wajah aur reh gayi file IDs."""
     _elapsed = max(time.time() - stats.start, 0)
-    body = [
-        f"✅ **__{title}__**",
-        _rg_bar(100),
-        f"**__Total:__** {stats.total}",
-        f"**__Ho gaya:__** {stats.ok}/{stats.total}  "
-        f"❌ {stats.fail}  ⏭ {getattr(stats, 'skipped', 0)}",
-        f"**__Total time:__** {time_formatter(int(_elapsed) * 1000)}",
+    _bacha = max(int(stats.total) - int(stats.ok), 0)
+    lines = [
+        "😈 " + _rg("MR. VILLAIN 2.0"),
+        "✅ " + _rg(str(title).upper().replace("!", "")),
+        "",
+        _red_bar(100),
+        _TREE_TOP,
+        f"┣⪼ 🗂️ : {stats.total} files",
+        "┣⪼ ⏳️ : 100.00%",
+        f"┣⪼ ⏱️ : {time_formatter(int(_elapsed) * 1000)}",
+        f"┣⪼ ❌ : {stats.fail} fail | {getattr(stats, 'skipped', 0)} skip",
     ]
     _sk181 = getattr(stats, "skipped", 0) or 0
     if _sk181:  # v181: skip ki wajah saaf dikhao
@@ -2496,21 +2543,22 @@ def _completion_text(stats, title="Transfer Complete!"):
         _so181 = getattr(stats, "skip_other", 0) or 0
         if _se181 + _sd181 + _so181 < _sk181:
             _so181 += _sk181 - (_se181 + _sd181 + _so181)
-        _parts181 = []
         if _se181:
-            _parts181.append(f"khali/deleted `{_se181}`")
+            lines.append(f"┣⪼ ⏭ : khali/deleted {_se181}")
         if _sd181:
-            _parts181.append(f"duplicate (pehle copy) `{_sd181}`")
+            lines.append(f"┣⪼ ⏭ : duplicate {_sd181}")
         if _so181:
-            _parts181.append(f"dusra/folder `{_so181}`")
-        body.append("⏭ **__Skip wajah:__** " + " • ".join(_parts181))
+            lines.append(f"┣⪼ ⏭ : dusra/folder {_so181}")
     _failed = sorted({int(x) for x in getattr(stats, "failed_ids", [])})
     if _failed:  # reh gayi files report me saaf, numberwise
-        _shown = ", ".join(str(x) for x in _failed[:20])
+        for _i185 in range(0, min(len(_failed), 20), 5):
+            lines.append("┣⪼ ❌ : reh gayi IDs " + ", ".join(
+                str(x) for x in _failed[_i185:_i185 + 5]))
         if len(_failed) > 20:
-            _shown += f" ... (+{len(_failed) - 20} aur, poori list neeche)"
-        body.append(f"❌ **__Reh gayi file IDs:__** `{_shown}`")
-    return _box_lines("Uploader", body)
+            lines.append(f"┣⪼ ❌ : ... (+{len(_failed) - 20} aur)")
+    lines.append(f"┣⪼ ✅ : {int(stats.ok)} ho gaya | {_bacha} bacha hai")
+    lines.append(_TREE_BOT)
+    return "\n".join(lines)
 
 
 async def _update_batch_status(status_msg, stats, force=False,
@@ -2555,14 +2603,17 @@ async def _premium_card(uid, bot_client=None):
         _tl, _ed, _et = "Lifetime ✅", "—", "—"  # v172: asli lifetime hi
     else:
         _tl, _ed, _et = "Expired ❌", "—", "—"
-    return "\n".join([
-        "⚜️ ᴘʀᴇᴍɪᴜᴍ ᴜꜱᴇʀ ᴅᴀᴛᴀ :",
+    # v185: premium card bhi tree design ke andar; lamba naam
+    # kaat kar, markdown nishan band karke — block na tode
+    _name184 = _md_escape(str(_name)[:24])
+    return _box_lines("", [
+        "**⚜️ ᴘʀᴇᴍɪᴜᴍ ᴜꜱᴇʀ ᴅᴀᴛᴀ :**",
         "",
-        f"👤 ᴜꜱᴇʀ : {_name}",
-        f"⚡ ᴜꜱᴇʀ ɪᴅ : {uid}",
-        f"⏰ ᴛɪᴍᴇ ʟᴇꜰᴛ : {_tl}",
-        f"⌛️ ᴇxᴘɪʀʏ ᴅᴀᴛᴇ : {_ed}",
-        f"⏱️ ᴇxᴘɪʀʏ ᴛɪᴍᴇ : {_et}",
+        f"**👤 ᴜꜱᴇʀ : {_name184}**",
+        f"**⚡ ᴜꜱᴇʀ ɪᴅ : {uid}**",
+        f"**⏰ ᴛɪᴍᴇ ʟᴇꜰᴛ : {_tl}**",
+        f"**⌛️ ᴇxᴘɪʀʏ ᴅᴀᴛᴇ : {_ed}**",
+        f"**⏱️ ᴇxᴘɪʀʏ ᴛɪᴍᴇ : {_et}**",
     ])
 
 
@@ -2609,7 +2660,7 @@ async def progress_bar(
     # jaisa). Har line _fancy() se guzarti hai, isliye saare akshar +
     # number bold dikhte hain. Numbers sab asli hain (bytes/speed/ETA/
     # counts).
-    # v177: circle bar ●◐○ (box card ke andar _transfer_box_lines banata hai)
+    # v185: heart ❤️ bar (_progress_card_text banata hai)
 
     remaining_bytes = max(total - current, 0)
     time_left = round(remaining_bytes / speed) if speed > 0 else 0
@@ -2656,26 +2707,17 @@ async def progress_bar(
         except Exception:
             pass
 
-    # v177: box wala destination card — wahi interface jo pinned
-    # card par hai (circle bar ●◐○, Progress/Done/Speed/ETA).
-    _body = []
-    if stats is not None and getattr(stats, "folder", ""):
-        _body.append(f"📂 {_rg_name(stats.folder)}")
-    _body.append(f"🆔 **__ID:__** `{mid_str}`")
-    _body += _transfer_box_lines(
-        "Uploading" if op == "UPLOADING" else "Downloading",
-        "📤" if op == "UPLOADING" else "📥",
-        _fname, current, total, speed)
-    if stats is not None and getattr(stats, "total", 0):
-        _cur = min(stats.done + 1, stats.total)
-        _left = max(stats.total - stats.done, 0)
-        _body += [
-            "",
-            f"**__Files:__** {_cur}/{stats.total}  ❌ {stats.fail}  "
-            f"⏭ {getattr(stats, 'skipped', 0)}",
-            f"**__Bachi files:__** {_left}",
-        ]
-    _text = _box_lines("Uploader", _body)
+    # v185: destination card bhi user wale design me — ek laal
+    # ❤️ bar, tree block, ho gaya/bacha line (pinned card jaisa).
+    _extra185 = []
+    if stats is not None and (stats.fail or getattr(stats, "skipped", 0)):
+        _extra185.append(
+            f"❌ : {stats.fail} fail | {getattr(stats, 'skipped', 0)} skip")
+    _text = _progress_card_text(
+        op, "📤" if op == "UPLOADING" else "📥",
+        getattr(stats, "folder", "") if stats is not None else "",
+        _fname, current, total, speed,
+        stats=stats, extra_lines=_extra185)
     # v118 SPEED: beech wale edits background me — upload inka wait na kare.
     # Aakhri edit (100%) await karo, taaki wo "✅ Sent" se pehle pakka lage.
     if current == total:
@@ -7251,16 +7293,22 @@ async def _run_mkchannels_inner(client, uid, usernames, status_msg, _ev, title=N
                     break
                 _remaining = int(MKCHANNELS_GAP) - _elapsed
                 _pct = int(_elapsed / MKCHANNELS_GAP * 100) if MKCHANNELS_GAP else 100
-                _bar = _circle_bar(_pct)  # v177: circle bar
+                _bar = _heart_bar(_pct)  # v185: heart ❤️ bar tree block ke andar
                 _rm, _rs = divmod(_remaining, 60)
                 try:
-                    await safe_edit(status_msg,
-                        f"⏳ **Agla channel banne me timer chal raha hai**\n\n"
-                        f"{_bar} {_pct}%\n"
-                        f"⏱️ Bacha hua time: `{_rm}:{_rs:02d}` / `2:00`\n\n"
-                        f"📢 Ban gaye: `{len(created)}` / `{len(usernames)}` • Baki: `{len(usernames) - i - 1}`\n"
-                        f"📛 Naam: `{title or usernames[0]}` • Agla: `@{usernames[i+1]}`\n\n"
-                        f"**❌ Cancel:** `/cancel`")
+                    await safe_edit(status_msg, _box_lines("", [
+                        "⏳ **Agla channel banne me**",
+                        "**timer chal raha hai**",
+                        f"**{_bar} {_pct}%**",
+                        f"⏱️ **Bacha time: {_rm}:{_rs:02d} / 2:00**",
+                        "",
+                        f"📢 **Ban gaye: {len(created)}/{len(usernames)}**",
+                        f"⏳ **Baki: {len(usernames) - i - 1}**",
+                        f"📛 **Naam:** {_rg_name(title or usernames[0])}",
+                        f"➡️ **Agla: @{usernames[i+1][:24]}**",
+                        "",
+                        "❌ **Cancel: /cancel**",
+                    ]))
                 except Exception:
                     pass
                 try:
@@ -10424,7 +10472,7 @@ def _channel_id_prompt(mode_label):
     """v102: mode-choice ke baad channel ID maangne wala prompt."""
     return (
         f"✅ {mode_label} mode selected\n\n"
-        "🔥 𝐏𝐑𝐎 𝐓𝐔𝐑𝐁𝐎 𝐓𝐑𝐀𝐍𝐒𝐅𝐄𝐑 𝐏𝐈𝐏𝐄𝐋𝐈𝐍𝐄 🔥\n\n"
+        "📥 **Copy Shuru Karo**\n\n"  # v183: saaf look
         "**STEP 1/2 — Source ka link bhejo**\n\n"
         "Jaise:\n"
         "• Message link — `https://t.me/channelname/123`\n"
@@ -10450,7 +10498,8 @@ def _welcome_text(uid, name=None):
         plan = "🛡 FREE TIER"
     _uname = ""
     if name:
-        _uname = "".join(c for c in str(name).strip() if c not in "*_[]()~`")[:32] or ""
+        # v184: lamba naam kaat kar — welcome block na tode
+        _uname = "".join(c for c in str(name).strip() if c not in "*_[]()~`")[:24] or ""
     _user_line = f"👤 User: {_uname}" if _uname else f"👤 User: `{uid}`"
     try:
         _dest_id = get_settings(uid).get("chat_id")
@@ -10458,22 +10507,27 @@ def _welcome_text(uid, name=None):
         _dest_id = None
     dest = f"`{_dest_id}`" if _dest_id else "Personal Chat"
     dest_id = f"`{_dest_id}`" if _dest_id else "Not Set"
-    return (
-        "\n".join(_rg_header()) + "\n"  # v175: Royal Gold welcome
-        + _RG_DIV + "\n"
-        "🔥 𝐔𝐋𝐓𝐑𝐀 𝐇𝐈𝐆𝐇-𝐒𝐏𝐄𝐄𝐃 𝐑𝐄𝐒𝐓𝐑𝐈𝐂𝐓𝐄𝐃 𝐂𝐎𝐍𝐓𝐄𝐍𝐓 𝐄𝐗𝐓𝐑𝐀𝐂𝐓𝐎𝐑 🔥\n"
-        f"{plan}\n\n"
-        "⚡ Bina kisi restriction ke kisi bhi Private/Public Channel ki files download aur forward karein!\n"
-        "🚀 Lightning-Fast Speed | Zero Master Bot Load | 100% Secure Sessions\n\n"
-        f"{_user_line}\n"
-        f"🔑 Session: {login} | 🎯 Target: ❌ Not Set\n"
-        f"🌋 Destination: {dest}\n"
-        f"🆔 Destination ID: {dest_id}\n"
-        f"💾 RAM Allocation Buffer: Turbo Mode ({MULTI_PARTS} parts/file)\n\n"
-        "📌 Apna operation niche diye gaye buttons se shuru karein:\n"
-        + _RG_DIV + "\n"
-        f"👑 {_rg('Powered by VILLAN')}"  # v175
-    )
+    # v185: welcome bhi tree design ke andar, sab bold,
+    # lambi lines chhoti-chhoti karke taaki block na toote
+    return _box_lines("", [
+        "📥 **Save Restriction Bot**",
+        f"**{plan}**",
+        "",
+        "**Private/Public channel-group se**",
+        "**files copy karein, folders ke saath.**",
+        "⚡ **Fast direct copy**",
+        "🔒 **Secure session**",
+        "",
+        f"**{_user_line}**",
+        f"🔑 **Session: {login}**",
+        "🎯 **Target: ❌ Not Set**",
+        f"🌋 **Destination: {dest}**",
+        f"🆔 **Destination ID: {dest_id}**",
+        "📌 **Niche diye buttons se**",
+        "**shuru karein:**",
+        "",
+        "😈 **Powered by MR. VILLAIN**",
+    ])
 
 
 def _owner_contact_url():
@@ -10630,9 +10684,9 @@ async def _handle_home_callbacks(client, query, uid, data):
         return
     if data == "home_plans":  # v177: See Plans
         await _edit_panel(query,
-            "📋 **__See Plans__**\n\n"
-            "🛡 **__Free Trial__** — ek ID par ek baar, 10 messages\n"
-            "👑 **__VIP Premium__** — unlimited copy, folder-wise clone, "
+            "📋 **See Plans**\n\n"
+            "🛡 **Free Trial** — ek ID par ek baar, 10 messages\n"
+            "👑 **VIP Premium** — unlimited copy, folder-wise clone, "
             "sab features\n\n"
             "Premium lene ke liye neeche wale button se owner se baat karo. "
             "Payment manual UPI se hoti hai; plan payment ke baad "
@@ -10646,7 +10700,7 @@ async def _handle_home_callbacks(client, query, uid, data):
         return
     if data == "home_terms":  # v177: See Terms
         await _edit_panel(query,
-            "📜 **__See Terms__**\n\n" + DISCLAIMER_TEXT + "\n\n" + WARNINGS_TEXT,
+            "📜 **See Terms**\n\n" + DISCLAIMER_TEXT + "\n\n" + WARNINGS_TEXT,
             _page_kb())
         return
     if data == "home_disclaimer":
@@ -11017,18 +11071,18 @@ async def _stats_text(client):
     except Exception:
         disk_free = "—"
     body = [
-        f"🏓 **__Ping:__** {ping_ms} ms" if ping_ms >= 0 else "🏓 **__Ping:__** —",
-        f"📊 **__Total Users:__** {total_users}",
-        f"💎 **__Premium Users:__** {premium_n}",
-        f"✅ **__Allowed Users:__** {allowed_n}",
-        f"🔑 **__Login Sessions:__** {sessions_n}",
-        f"📦 **__Aaj Copy Hui Files:__** {today_n}",
-        f"📦 **__Total Copy (v177 se):__** {total_copied}",
-        f"⚙️ **__Chal Rahe Kaam:__** {len(ACTIVE_BATCHES) + len(CLONE_ACTIVE)}",
-        f"⏳ **__Bot Uptime:__** {uptime}",
-        f"💾 **__Disk Free:__** {disk_free}",
-        f"🤖 **__Version:__** {VERSION}",
-        f"🐍 **__Python:__** {sys.version.split()[0]}",
+        f"🏓 **Ping:** {ping_ms} ms" if ping_ms >= 0 else "🏓 **Ping:** —",
+        f"📊 **Total Users:** {total_users}",
+        f"💎 **Premium Users:** {premium_n}",
+        f"✅ **Allowed Users:** {allowed_n}",
+        f"🔑 **Login Sessions:** {sessions_n}",
+        f"📦 **Aaj Copy Hui Files:** {today_n}",
+        f"📦 **Total Copy (v177 se):** {total_copied}",
+        f"⚙️ **Chal Rahe Kaam:** {len(ACTIVE_BATCHES) + len(CLONE_ACTIVE)}",
+        f"⏳ **Bot Uptime:** {uptime}",
+        f"💾 **Disk Free:** {disk_free}",
+        f"🤖 **Version:** {VERSION}",
+        f"🐍 **Python:** {sys.version.split()[0]}",
     ]
     return _box_lines("Stats", body)
 
@@ -11057,7 +11111,7 @@ async def _run_speedtest(client, uid):
     status = None
     try:
         status = await client.send_message(
-            uid, "🚀 **__Speedtest chal raha hai...__**\nPing nap raha hu ⏳",
+            uid, "🚀 **Speedtest chal raha hai...**\nPing nap raha hu ⏳",
             parse_mode=enums.ParseMode.MARKDOWN)
         import aiohttp as _aio
         timeout = _aio.ClientTimeout(total=90)
@@ -11067,7 +11121,7 @@ async def _run_speedtest(client, uid):
                 await r.read()
             ping_ms = (time.time() - _t0) * 1000
 
-            await safe_edit(status, "🚀 **__Speedtest chal raha hai...__**\n"
+            await safe_edit(status, "🚀 **Speedtest chal raha hai...**\n"
                                     "Download nap raha hu ⏳")
             down_bytes = 10 * 1024 * 1024
             got = 0
@@ -11079,7 +11133,7 @@ async def _run_speedtest(client, uid):
             down_sec = max(time.time() - _t0, 0.001)
             down_mbps = got * 8 / down_sec / 1048576
 
-            await safe_edit(status, "🚀 **__Speedtest chal raha hai...__**\n"
+            await safe_edit(status, "🚀 **Speedtest chal raha hai...**\n"
                                     "Upload nap raha hu ⏳")
             up_bytes = 5 * 1024 * 1024
             _t0 = time.time()
@@ -11089,17 +11143,18 @@ async def _run_speedtest(client, uid):
             up_sec = max(time.time() - _t0, 0.001)
             up_mbps = up_bytes * 8 / up_sec / 1048576
         body = [
-            f"🏓 **__Ping:__** {ping_ms:.0f} ms",
-            f"📥 **__Download:__** {down_mbps:.2f} Mbps "
+            f"🏓 **Ping:** {ping_ms:.0f} ms",
+            f"📥 **Download:** {down_mbps:.2f} Mbps "
             f"({down_mbps / 8:.2f} MB/s)",
-            _circle_bar(min(down_mbps, 100)),
-            f"📤 **__Upload:__** {up_mbps:.2f} Mbps "
-            f"({up_mbps / 8:.2f} MB/s)",
-            _circle_bar(min(up_mbps, 100)),
-            f"⏳ **__Bot Uptime:__** "
+            f"📤 **Upload:** {up_mbps:.2f} Mbps "
+            f"({up_mbps / 8:.2f} MB/s)",  # v183: speedtest par bar nahi
+            f"⏳ **Bot Uptime:** "
             f"{time_formatter(int(time.time() - _BOT_START_TIME) * 1000)}",
-            "ℹ️ Ye host ke internet ki speed hai, Telegram ki nahi — "
-            "Telegram par speed isse kam bhi ho sakti hai.",
+            # v184: lambi note chhoti lines me — block na tode
+            "ℹ️ **Ye host ke internet ki**",
+            "**speed hai, Telegram ki nahi.**",
+            "**Telegram par speed isse**",
+            "**kam bhi ho sakti hai.**",
         ]
         await safe_edit(status, _box_lines("Speedtest", body))
     except Exception as e:
@@ -11108,7 +11163,7 @@ async def _run_speedtest(client, uid):
             if status is not None:
                 await safe_edit(
                     status,
-                    "❌ **__Speedtest fail ho gaya.__**\n"
+                    "❌ **Speedtest fail ho gaya.**\n"
                     "Host se speed server tak connection nahi bana. "
                     "Thodi der baad dobara try karo.")
         except Exception:
@@ -11141,7 +11196,7 @@ async def _run_broadcast(client, owner_uid, reply_msg, text):
         users = [u for u in _broadcast_user_ids() if u != owner_uid]
         status = await client.send_message(
             owner_uid,
-            f"📢 **__Broadcast shuru__** — {len(users)} users ko bhej raha hu ⏳",
+            f"📢 **Broadcast shuru** — {len(users)} users ko bhej raha hu ⏳",
             parse_mode=enums.ParseMode.MARKDOWN)
         sent = failed = 0
         for i, uid in enumerate(users, 1):
@@ -11170,15 +11225,17 @@ async def _run_broadcast(client, owner_uid, reply_msg, text):
             if i % 20 == 0:
                 await safe_edit(
                     status,
-                    f"📢 **__Broadcast chal raha hai__** — {i}/{len(users)}\n"
+                    f"📢 **Broadcast chal raha hai** — {i}/{len(users)}\n"
                     f"✅ {sent}  ❌ {failed}")
             await asyncio.sleep(max(UPDATE_BROADCAST_GAP, 0.1))
         body = [
-            "✅ **__Broadcast Complete!__**",
-            _circle_bar(100),
-            f"**__Bheja:__** {sent} users ko",
-            f"**__Fail:__** {failed} users "
-            "(bot block / account band ho sakta hai)",
+            "✅ **Broadcast Complete!**",
+            f"**{_heart_bar(100)} 100%**",  # v186: heart bar tree block ke andar
+            "",
+            f"**Bheja: {sent} users ko**",
+            f"**Fail: {failed} users**",
+            "**(bot block / account**",
+            "**band ho sakta hai)**",
         ]
         await safe_edit(status, _box_lines("Broadcast", body))
     except Exception as e:
@@ -11202,7 +11259,7 @@ async def broadcast_handler(client, message):
         text = parts[1].strip() if len(parts) > 1 else ""
         if not text:
             await message.reply_text(
-                "📢 **__Broadcast__**\n\n"
+                "📢 **Broadcast**\n\n"
                 "Jo message sab users ko bhejna hai, uspar reply karke "
                 "`/broadcast` likho.\n"
                 "Ya seedha likho: `/broadcast tumhara message`",
@@ -11391,7 +11448,7 @@ def _help_page_kb(page, total):
 async def _send_help_page(client, query_or_message, uid, page):
     pages = _HELP_PAGES.get(uid) or _help_make_pages(uid)
     page = max(0, min(page, len(pages) - 1))
-    text = (f"📖 **__Help & Guide — Page {page + 1}/{len(pages)}__**\n\n"
+    text = (f"📖 **Help & Guide — Page {page + 1}/{len(pages)}**\n\n"
             + pages[page])
     kb = _help_page_kb(page, len(pages))
     msg = getattr(query_or_message, "message", query_or_message)
@@ -11413,7 +11470,7 @@ async def help_handler(client, message):
     _help_make_pages(message.chat.id)
     pages = _HELP_PAGES[message.chat.id]
     await message.reply_text(
-        f"📖 **__Help & Guide — Page 1/{len(pages)}__**\n\n" + pages[0],
+        f"📖 **Help & Guide — Page 1/{len(pages)}**\n\n" + pages[0],
         parse_mode=enums.ParseMode.MARKDOWN,
         reply_markup=_help_page_kb(0, len(pages)))
 
@@ -12207,7 +12264,7 @@ async def settings_callbacks(client, query):
         elif data == "owner_broadcast":
             await client.send_message(
                 uid,
-                "📢 **__Broadcast__**\n\n"
+                "📢 **Broadcast**\n\n"
                 "Jo message sab users ko bhejna hai, uspar reply karke "
                 "`/broadcast` likho.\n"
                 "Ya seedha likho: `/broadcast tumhara message`",
@@ -14052,7 +14109,7 @@ async def main():
     print(f"👉 VERSION: {VERSION}", flush=True)
     print("👉 V168: LOGIN/PREMIUM REDEPLOY-PROOF — backup group se restore owner /login par bhi hoga (v167 bold + log copy same)", flush=True)
     print("👉 V169: LOG GROUP COPY default ON (purane bot jaisa, user folder me lecture/file) + DESTINATION channel/folder dono me live uploading card", flush=True)
-    print("👉 V177: box interface + circle bar ●◐○, See Plans/Terms/Contact button, help pages, owner /stats /speedtest /broadcast, tez parallel upload (pool reuse)", flush=True)
+    print("👉 V186: progress bar heart wala — ❤️ bhara, 🤍 khali, ╭━━━━❰ᴘʀᴏɢʀᴇss ʙᴀʀ❱━➣ block, ho gaya/bacha line", flush=True)
     print("👉 LOG GROUP COPY: " + ("ON — har file user ke naam wale folder me alag se bhi jayegi"
           if LOG_GROUP_ID else
           "OFF — env me LOG_GROUP_ID set karo, tabhi log folder me copy jayegi"), flush=True)
