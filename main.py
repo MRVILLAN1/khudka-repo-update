@@ -602,7 +602,7 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # (3) login/premium change par backup upload ka wait hoga;
 # (4) backup file search se milegi (busy group me history 100 se
 # bahar ja sakti thi). Baaki sab v167 jaisa.
-VERSION = "v179"  # v179: public group folder-wise direct forward fix (Kurigram me drop_author nahi, hide_sender_name hai — bulk forward har baar TypeError par gir raha tha) + dest folders pakke
+VERSION = "v180"  # v180: public folder group bina user login (bot direct forward, owner SESSION_STRING sirf folder-list fallback) + dest bot-admin check
 _BOT_START_TIME = time.time()  # v177: /stats uptime ke liye
 ORDER_RETRY_ATTEMPTS = 3  # v174: fail file wahi ruk kar kul itni baar try hogi
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
@@ -723,6 +723,7 @@ CLONE_RESUME_FILE = os.path.join(DATA_DIR, "clone_resume.json")  # v173: clone a
 CHANNELS_FILE = os.path.join(DATA_DIR, "channels.json")
 # v103 AUTO-DEST: ek user ID -> do slot: channel + group (ek-ek hi banega).
 AUTO_DEST_FILE = os.path.join(DATA_DIR, "auto_dest.json")
+DEST_TOPICS_FILE = os.path.join(DATA_DIR, "dest_topics.json")  # v180: bot-admin dest folders reuse
 # v72 /free: ek ID par sirf ek baar, 10 messages ka trial.
 FREE_FILE = os.path.join(DATA_DIR, "free_used.json")
 # v139: duplicate-copy record — same user+source+dest par pehle se copy
@@ -768,7 +769,7 @@ except ValueError:
     BACKUP_CHAT_ID = None
 _BACKUP_KNOWN = ("sessions.json", "allowed_users.json", "subscriptions.json",
                   "user_settings.json", "user_topics.json", "channels.json", "free_used.json",
-                  "auto_dest.json", "copied_ids.json", "batch_resume.json", "clone_resume.json",  # v173
+                  "auto_dest.json", "dest_topics.json", "copied_ids.json", "batch_resume.json", "clone_resume.json",  # v173/v180
                   "paused_users.json")
 _BACKUP_MSG_IDS = {}  # filename -> aakhri backup message id (delete-and-replace)
 # v168: redeploy ke baad fresh container me local files khaali/missing
@@ -799,6 +800,7 @@ def _backup_stores():
         "batch_resume.json": BATCH_RESUME_FILE,
         "clone_resume.json": CLONE_RESUME_FILE,  # v173
         "auto_dest.json": AUTO_DEST_FILE,
+        "dest_topics.json": DEST_TOPICS_FILE,  # v180
         "copied_ids.json": COPIED_FILE,
         "paused_users.json": os.path.join(DATA_DIR, "paused_users.json"),
     }
@@ -5551,8 +5553,18 @@ async def _resume_dest_choice(client, query, choice):
     if kind == "group":
         _src = ctx["src"]
         _ub = await get_userbot(uid)
-        if _ub is None:
-            await client.send_message(uid, "❌ Group se nikalne ke liye pehle `/login` karo.")
+        # v180: public group ka purana destination bina user login chalega;
+        # naya group banana ho ya source private ho tabhi login lagega.
+        if _ub is None and not (choice == "old" and ctx.get("is_pub")):
+            if choice == "new" and ctx.get("is_pub"):
+                await client.send_message(
+                    uid,
+                    "❌ **Naya destination group login account se banega.**\n"
+                    "Bina `/login` public folder copy chalani hai to dobara "
+                    "chalao aur **📂 Purana wala** destination chuno — bot "
+                    "wahan admin hona chahiye.")
+            else:
+                await client.send_message(uid, "❌ Group se nikalne ke liye pehle `/login` karo.")
             return
         if choice == "new":
             _auto_dest_clear_slot(uid, "group")
@@ -8367,6 +8379,195 @@ async def run_export(client, uid, src_chat, status_msg):
         await message_reply(status_msg, f"❌ List bhejna fail: {e}")
 
 
+# --- v180: PUBLIC FOLDER GROUP BINA USER LOGIN ---
+# Public (username wala) forum group ke liye user ka /login shart nahi
+# hai. Bot source padhega aur destination folders me 50-50 direct
+# forward karega. Bot ko folder list padhne me dikkat aaye to owner ke
+# SESSION_STRING account se sirf folder list try hogi; private group
+# par purani login wali shart waisi hi rahegi.
+def _chat_is_public180(chat, chat_id=None):
+    """v180: username/usernames wala chat public hai; username input bhi."""
+    return bool(
+        isinstance(chat_id, str)
+        or getattr(chat, "username", None)
+        or getattr(chat, "usernames", None))
+
+
+async def _owner_userbot180():
+    """v180: owner SESSION_STRING account lao (sirf public folder-list
+    fallback ke liye). Na ho/start na ho to None."""
+    if user is None:
+        return None
+    try:
+        if await _start_owner_userbot():
+            return user
+    except Exception as e:
+        print(f"[PUBLIC180] owner fallback start fail: {e}", flush=True)
+    return None
+
+
+async def _list_topics_fallback180(bot_client, src_chat, userbot=None, allow_owner=True):
+    """v180: folder list pehle login account (ho to), warna bot, phir
+    owner SESSION_STRING account se try karo.
+    Returns (topics_or_None, error_text). Khali list ka matlab folder
+    sach me nahi mile; None ka matlab koi bhi account list nahi padh paya."""
+    _errors180 = []
+    _tried180 = []
+    for _label180, _reader180 in (
+            ("login account", userbot), ("bot", bot_client)):
+        if _reader180 is None or any(_reader180 is _x for _x in _tried180):
+            continue
+        _tried180.append(_reader180)
+        try:
+            _topics180 = await _clone_list_topics(_reader180, src_chat)
+            if _topics180:
+                return _topics180, ""
+            if _label180 == "login account":
+                return [], ""  # login account ne pakka khali list di
+            # Bot ko khali list mili ho sakti hai jab wo forum ke andar
+            # ka member na ho — owner se ek baar confirm kar lo.
+            _errors180.append(f"{_label180}: folder list khali mili")
+        except Exception as e:
+            _errors180.append(f"{_label180}: {type(e).__name__}: {e}")
+            print(f"[PUBLIC180] topics list fail ({_label180}): {e}",
+                  flush=True)
+    _owner180 = await _owner_userbot180() if allow_owner else None
+    if _owner180 is not None and not any(
+            _owner180 is _x for _x in _tried180):
+        try:
+            _topics180 = await _clone_list_topics(_owner180, src_chat)
+            if _topics180:
+                print("[PUBLIC180] folder list owner SESSION_STRING "
+                      "account se mil gayi", flush=True)
+                return _topics180, ""
+            return [], ""  # owner account ne pakka khali list di
+        except Exception as e:
+            _errors180.append(f"owner account: {type(e).__name__}: {e}")
+            print(f"[PUBLIC180] topics list fail (owner): {e}", flush=True)
+    elif allow_owner and _owner180 is None:
+        _errors180.append("owner SESSION_STRING account available nahi hai")
+    # Bot ki khali list akeli pakki nahi hai — owner confirm na kare to
+    # folder chhup sakte hain, isliye None dekar saaf wajah/login hoga.
+    return None, "; ".join(_errors180)
+
+
+def _public_dest_setup_text180():
+    """v180: bina login public folder copy ke liye dest setup message."""
+    return (
+        "❌ **Destination group set nahi hai — login ki zaroorat nahi hai.**\n\n"
+        "Public folder group bina `/login` chalega, lekin files rakhne ke "
+        "liye ek destination group chahiye:\n"
+        "1. Apne destination group me **Topics ON** karo\n"
+        "2. Is bot ko wahan **admin** banao (Manage Topics permission ke saath)\n"
+        "3. `/settings` me us group ki **Chat ID** set karo\n"
+        "4. Phir dobara Start Forwarding se public group ka link bhejo\n\n"
+        "Tab bot khud folders bana kar 50-50 direct forward karega.")
+
+
+async def _bot_dest_admin_check180(bot_client, dest_id, need_topics=False):
+    """v180: destination me bot admin hai ya nahi, saaf wajah ke saath.
+    Returns (ok, reason, chat)."""
+    try:
+        _chat180 = await bot_client.get_chat(dest_id)
+    except Exception as e:
+        return False, f"destination bot ko khul nahi raha ({e})", None
+    try:
+        _me180 = await bot_client.get_me()
+        _member180 = await bot_client.get_chat_member(dest_id, _me180.id)
+    except Exception as e:
+        return False, f"bot destination ka member/admin nahi lag raha ({e})", _chat180
+    _status180 = getattr(getattr(_member180, "status", None), "value",
+                         getattr(_member180, "status", ""))
+    if str(_status180).lower() not in ("owner", "administrator", "creator"):
+        return False, "bot destination me admin nahi hai", _chat180
+    _priv180 = getattr(_member180, "privileges", None)
+    if need_topics and _priv180 is not None:
+        _can_topics180 = getattr(_priv180, "can_manage_topics", None)
+        if _can_topics180 is False:
+            return False, "bot admin hai lekin Manage Topics permission OFF hai", _chat180
+    if _chat_type_str(_chat180) == "channel" and _priv180 is not None:
+        _can_post180 = getattr(_priv180, "can_post_messages", None)
+        if _can_post180 is False:
+            return False, "bot admin hai lekin Post Messages permission OFF hai", _chat180
+    return True, "", _chat180
+
+
+def _dest_topics_saved180(dest_id):
+    """v180: pehle bot se bane destination folders ka saved map lao.
+    Purani fbatch mapping bhi merge karo taaki duplicate folder na bane."""
+    _map180 = {}
+    for _path180 in (FBATCH_TOPICS_FILE, DEST_TOPICS_FILE):
+        try:
+            _data180 = _load_json(_path180, {})
+            _saved180 = (_data180.get(str(dest_id))
+                         if isinstance(_data180, dict) else None)
+            if isinstance(_saved180, dict):
+                for _title180, _tid180 in _saved180.items():
+                    try:
+                        _map180[str(_title180).lower()] = int(_tid180)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+    return _map180
+
+
+def _dest_topic_save180(dest_id, title, topic_id):
+    """v180: bot se bana destination folder yaad rakho (dobara reuse)."""
+    try:
+        def _mut180(data):
+            if not isinstance(data, dict):
+                data = {}
+            _slot180 = data.get(str(dest_id))
+            if not isinstance(_slot180, dict):
+                _slot180 = {}
+            _slot180[(title or "Folder").lower()] = int(topic_id)
+            data[str(dest_id)] = _slot180
+            return data
+        _update_store(DEST_TOPICS_FILE, {}, _mut180)
+    except Exception as e:
+        print(f"[PUBLIC180] dest folder save fail: {e}", flush=True)
+
+
+async def _list_dest_topics_any180(actor, dest_id):
+    """v180: destination ke pehle se bane folders actor/owner/saved map
+    se lao. Bot raw list na padh paye to saved map duplicate rokega."""
+    _map180 = _dest_topics_saved180(dest_id)
+    _readers180 = [actor]
+    for _idx180 in range(2):
+        _reader180 = _readers180[_idx180] if _idx180 < len(_readers180) else None
+        if _reader180 is None:
+            continue
+        try:
+            _topics180 = await _clone_list_topics(_reader180, dest_id)
+            for _tid180, _title180 in (_topics180 or []):
+                _map180[_title180.lower()] = _tid180
+            if _topics180:
+                break
+        except Exception as e:
+            print(f"[PUBLIC180] dest folder list fail: {e}", flush=True)
+        if _idx180 == 0:
+            _owner180 = await _owner_userbot180()
+            if _owner180 is not None and _owner180 is not actor:
+                _readers180.append(_owner180)
+    return _map180
+
+
+async def _create_dest_topic180(actor, dest_id, title, bot_only=False):
+    """v180: destination folder banao. Bina-login raste par Bot API se
+    banega (bot admin + Manage Topics chahiye); login raste par purana
+    user-account wala tareeka waisa hi rahega."""
+    if bot_only:
+        _tid180 = await _botapi_create_topic_for_chat(dest_id, title)
+        if _tid180:
+            _dest_topic_save180(dest_id, title, _tid180)
+        return _tid180
+    _tid180 = await _clone_create_topic(actor, dest_id, title)
+    if _tid180:
+        _dest_topic_save180(dest_id, title, _tid180)
+    return _tid180
+
+
 async def run_clone(client, uid, src_chat, status_msg, only_topic=None, range_start=None, range_end=None, dest_override=None, dest_title=None, mode_label="Clone", dest_channel=None, free_charged=0):
     """v172: PARALLEL_TASKS limit ke andar clone chalao."""
     async with _TASK_SEM:
@@ -8384,10 +8585,43 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
     v72: only_topic diya ho to sirf wahi folder nikalega, range_start/end
     diye hon to sirf us message-ID range ke messages nikalenge."""
     userbot = await get_userbot(uid)
+    _public_no_login180 = False  # v180: bot hi source/dest actor hoga
     if not userbot:
-        await message_reply(status_msg, "❌ Pehle `/login` karo — naya group tumhare "
-                            "account se banega, isliye login session zaroori hai.")
-        return
+        # v180: naya group banana ho to login lagega; lekin public group
+        # ka existing destination (settings/auto group/channel) bina user
+        # login chalega — bot folder list padhkar direct forward karega.
+        if not (dest_override or dest_channel):
+            if free_charged:
+                _free_refund(uid, free_charged)  # v180: kaam shuru hi nahi hua
+            if isinstance(src_chat, str):
+                await message_reply(status_msg, _public_dest_setup_text180())
+            else:
+                await message_reply(
+                    status_msg,
+                    "❌ Pehle `/login` karo — private source ya naya group "
+                    "tumhare account se hoga, isliye login session zaroori hai.")
+            return
+        try:
+            _src_probe180 = await client.get_chat(src_chat)
+        except Exception as e:
+            if free_charged:
+                _free_refund(uid, free_charged)  # v180
+            await message_reply(
+                status_msg,
+                "❌ **Bot source group ko dekh nahi pa raha**, isliye bina "
+                f"login copy nahi hogi. Wajah: `{e}`\n"
+                "Bot ko source group me add karo, ya `/login` karke chalao.")
+            return
+        if not _chat_is_public180(_src_probe180, src_chat):
+            if free_charged:
+                _free_refund(uid, free_charged)  # v180
+            await message_reply(
+                status_msg,
+                "❌ **Ye private group hai — pehle `/login` karo.**\n"
+                "Bina login sirf public (username wala) folder group chalega.")
+            return
+        userbot = client  # v180: aage ke saare source/dest kaam bot karega
+        _public_no_login180 = True
     cancel_event = asyncio.Event()
     CLONE_ACTIVE[uid] = cancel_event
     CLONE_SKIP[uid] = set()  # v136: skip-folder button ke liye
@@ -8396,7 +8630,7 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
     _clone_hb = None  # v172: finally me NameError na aaye
     copied = failed = skipped = 0  # v172: early return par bhi defined
     _clone_start173 = time.time()  # v173: completion report ka total time
-    _src_public173 = False  # v173: public group = fast forward rasta
+    _src_public173 = _public_no_login180  # v173/v180: public = fast forward
     _src_fwd179 = src_chat  # v179
     _fwd_blocked179 = False  # v179: protected source par bulk baar-baar try nahi
     _free_charged_clone = free_charged  # v172: caller pehle kaat chuka ho to
@@ -8409,14 +8643,33 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
                                   or getattr(src, "usernames", None))
             _src_fwd179 = getattr(src, "id", None) or src_chat  # v179: forward numeric peer se
         except Exception as e:
-            await message_reply(status_msg, f"❌ Source group nahi khul raha: {e}\n"
-                                "Check karo ki tumhara account us group ka member hai.")
+            if _public_no_login180:
+                await message_reply(
+                    status_msg,
+                    f"❌ **Bot source group nahi khol pa raha:** `{e}`\n"
+                    "Bot ko source group me add karo, ya `/login` karke chalao.")
+            else:
+                await message_reply(status_msg, f"❌ Source group nahi khul raha: {e}\n"
+                                    "Check karo ki tumhara account us group ka member hai.")
             return
         await safe_edit(status_msg, f"🔍 **Clone shuru:** `{src_title}`\nFolders nikal raha hun...")
-        try:
-            topics = await _clone_list_topics(userbot, src_chat)
-        except Exception as e:
-            print(f"[CLONE] list topics fail (forum nahi?): {e}", flush=True)
+        # v180: bot folder list na padh paye to owner SESSION_STRING
+        # account se try hoga; phir bhi na mile tabhi login maangenge.
+        topics, _topic_err180 = await _list_topics_fallback180(
+            client, src_chat,
+            userbot=None if _public_no_login180 else userbot,
+            allow_owner=_src_public173)
+        if topics is None:
+            print(f"[CLONE] list topics fail (forum nahi?): {_topic_err180}",
+                  flush=True)
+            if _public_no_login180 and getattr(src, "is_forum", False):
+                await message_reply(
+                    status_msg,
+                    "❌ **Public group hai, lekin folder list nahi padh paya.**\n"
+                    f"Wajah: `{_topic_err180}`\n"
+                    "Bot ko source group me add karo, ya `/login` karke chalao — "
+                    "tab folders ke saath copy hogi.")
+                return
             topics = None
         topic_titles = {tid: ttitle for tid, ttitle in (topics or [])}
         # v72 folder filter: naam galat ho to khaali group banane se pehle hi rok do
@@ -8446,8 +8699,31 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
             except Exception:
                 _hi = None
         if not _hi or _hi < _lo:
-            await message_reply(status_msg, "❌ Is range me koi message nahi mila — source ya range check karo.")
+            if _public_no_login180:
+                await message_reply(
+                    status_msg,
+                    "❌ **Bot source ki history nahi padh pa raha.**\n"
+                    "Bot ko source public group me add karo, ya `/login` "
+                    "karke chalao. Range sahi ho to dobara try karo.")
+            else:
+                await message_reply(status_msg, "❌ Is range me koi message nahi mila — source ya range check karo.")
             return
+        if _public_no_login180:
+            _history_ok180 = False
+            try:
+                async for _hm180 in userbot.get_chat_history(src_chat, limit=1):
+                    _history_ok180 = bool(_hm180)
+                    break
+            except Exception as _he180:
+                print(f"[PUBLIC180] bot history preflight fail: {_he180}",
+                      flush=True)
+            if not _history_ok180:
+                await message_reply(
+                    status_msg,
+                    "❌ **Bot source ki history nahi padh pa raha.**\n"
+                    "Bot ko source public group me add karo, ya `/login` "
+                    "karke chalao. Abhi kuch copy nahi hua.")
+                return
         _total_ids = _hi - _lo + 1
         # v172: free trial quota clone/group raste par bhi — pehle yahan
         # koi check nahi tha, free user unlimited nikaal sakta tha.
@@ -8507,6 +8783,24 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
             if not dest_id:
                 await message_reply(status_msg, "❌ Naya group nahi ban paya (koi id nahi mili).")
                 return
+        # v180: bina-login public raste par destination me bot admin
+        # hona hi chahiye; na ho to copy shuru karne se pehle saaf roko.
+        if _public_no_login180:
+            _dest_ok180, _dest_reason180, _dest_chat180 = \
+                await _bot_dest_admin_check180(
+                    client, dest_id,
+                    need_topics=bool(topics and not dest_channel))
+            if not _dest_ok180:
+                await message_reply(
+                    status_msg,
+                    "❌ **Destination me bot admin nahi hai**, isliye bina "
+                    "login folder copy nahi hogi.\n"
+                    f"Wajah: `{_dest_reason180}`\n"
+                    "Destination group/channel me is bot ko **admin** banao"
+                    + (" (Manage Topics permission ke saath)"
+                       if topics and not dest_channel else "")
+                    + ", phir dobara chalao. Abhi kuch copy nahi hua.")
+                return
         # v179: destination me bhi wahi folders (topics) banein — dest
         # group forum na ho to pehle Topics ON (ToggleForum) try karo.
         # Na ho paye aur source me folders hon to files General me dhair
@@ -8518,7 +8812,7 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
                 _dest_forum179 = getattr(_dchat179, "is_forum", None)
             except Exception as _de179:
                 print(f"[CLONE] v179 dest forum check fail: {_de179}", flush=True)
-            if _dest_forum179 is False:
+            if _dest_forum179 is False and not _public_no_login180:
                 try:
                     from pyrogram import raw as _raw179
                     await userbot.invoke(_raw179.functions.channels.ToggleForum(
@@ -8532,9 +8826,9 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
             if _dest_forum179 is False:
                 await message_reply(
                     status_msg,
-                    "❌ **Destination group me Topics (folders) ON nahi hain**, "
-                    "aur bot ON bhi nahi kar paya.\n"
-                    "Dest group ki Settings me jaake **Topics ON** karo, phir "
+                    "❌ **Destination group me Topics (folders) ON nahi hain.**\n"
+                    "Dest group ki Settings me jaake **Topics ON** karo, bot ko "
+                    "**admin (Manage Topics)** rakho, phir "
                     "dobara chalao — tab har folder ke lecture usi naam ke "
                     "folder me direct forward honge. Abhi kuch copy nahi hua.")
                 return
@@ -8590,11 +8884,9 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
             # v103: reuse wale group me pehle se bane folders dobara mat banao.
             _existing = {}
             if dest_override:
-                try:
-                    _dt = await _clone_list_topics(userbot, dest_id)
-                    _existing = {t.lower(): tid for tid, t in (_dt or [])}
-                except Exception:
-                    _existing = {}
+                # v180: bot raw folder list na padh paye to owner/saved
+                # mapping se pehle bane folders reuse honge, duplicate nahi.
+                _existing = await _list_dest_topics_any180(userbot, dest_id)
             for tid, ttitle in topics:
                 if tid == 1:
                     continue
@@ -8605,12 +8897,28 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
                 if ttitle.lower() in _existing:
                     dest_map[tid] = _existing[ttitle.lower()]
                     continue
-                new_tid = await _clone_create_topic(userbot, dest_id, ttitle)
-                if not new_tid:  # v179: ek baar aur try, phir hi General
+                new_tid = await _create_dest_topic180(
+                    userbot, dest_id, ttitle,
+                    bot_only=_public_no_login180)  # v180: Bot API folder
+                if not new_tid:  # v179: ek baar aur try
                     await asyncio.sleep(2)
-                    new_tid = await _clone_create_topic(userbot, dest_id, ttitle)
+                    new_tid = await _create_dest_topic180(
+                        userbot, dest_id, ttitle,
+                        bot_only=_public_no_login180)
                 if new_tid:
                     dest_map[tid] = new_tid
+                elif _public_no_login180:
+                    # v180: bina-login raste par folder na bane to files
+                    # General me dhair nahi hongi — bot admin/Topics ki
+                    # saaf wajah dekar copy shuru hone se pehle roko.
+                    _clone_clear_resume(uid)
+                    await message_reply(
+                        status_msg,
+                        f"❌ **Destination folder `{ttitle}` nahi ban paya.**\n"
+                        "Destination group me **Topics ON** rakho aur is bot "
+                        "ko **admin (Manage Topics permission)** banao, phir "
+                        "dobara chalao. Abhi koi file copy nahi hui.")
+                    return
                 else:
                     print(f"[CLONE] v179 folder '{ttitle}' dest me nahi bana — is folder ki files General me jayengi", flush=True)
                     await safe_edit(
@@ -12200,6 +12508,24 @@ async def message_dispatcher(client, message):
         _ub = await get_userbot(user_id)
         _chat, _is_pub, _is_forum = await _resolve_batch_source(client, _ub, _cid)
         if _chat is None:
+            # v180: public username bot ko na dikhe to owner account se
+            # confirm karke saaf wajah do; login tabhi maango jab bot
+            # source dekh hi na sake ya source private ho.
+            if _ub is None and isinstance(_cid, str):
+                _owner180 = await _owner_userbot180()
+                if _owner180 is not None:
+                    try:
+                        _owner_chat180 = await _owner180.get_chat(_cid)
+                    except Exception:
+                        _owner_chat180 = None
+                    if _owner_chat180 is not None and _chat_is_public180(
+                            _owner_chat180, _cid):
+                        await message.reply_text(
+                            "❌ **Public group hai, lekin bot use dekh nahi pa raha.**\n"
+                            "Bot ko source group me add karo — phir bina "
+                            "`/login` folders ke saath direct forward hoga. "
+                            "Ya `/login` karke chalao.")
+                        return
             await message.reply_text(
                 "❌ Channel/group nahi khul raha.\n"
                 "• Public ho to bot ko group me add karo, ya link check karo\n"
@@ -12216,19 +12542,24 @@ async def message_dispatcher(client, message):
         _st["is_group"] = _chat_type_str(_chat) in ("group", "supergroup")
         _ctype = "Public" if _is_pub else "Private"
         if _is_forum:
-            if _ub is None:
-                await message.reply_text("❌ Folder wale group ke liye pehle `/login` karo.")
-                return
-            # v133 FIX: ye call pehle bina safety ke thi — GetForumTopics
-            # par koi bhi error (session/peer/flood) aaye to poora message
-            # handler chup-chaap mar jata tha, user ko koi reply hi nahi
-            # jata tha (bot atka hua lagta tha). Ab error log hoga aur
-            # flow aage badhega (folder list na mile to range wala step
-            # aayega, bot chup nahi rahega).
-            try:
-                _topics = await _clone_list_topics(_ub, _cid)
-            except Exception as e:
-                print(f"[BATCH] topics list fail (flow aage badhega): {e}", flush=True)
+            # v180: folder wale PUBLIC group par login ki shart nahi hai.
+            # Folder list bot padhega; dikkat aaye to owner SESSION_STRING
+            # account try hoga. Dono na padh payein tabhi saaf wajah ke
+            # saath login/add-bot bola jayega. Private par upar wali
+            # login shart pehle hi lag chuki hai.
+            _topics, _topic_err180 = await _list_topics_fallback180(
+                client, _cid, userbot=_ub, allow_owner=_is_pub)
+            if _topics is None:
+                print(f"[BATCH] topics list fail: {_topic_err180}",
+                      flush=True)
+                if _ub is None and _is_pub:
+                    await message.reply_text(
+                        "❌ **Public folder group hai, lekin folder list "
+                        "nahi padh paya.**\n"
+                        f"Wajah: `{_topic_err180}`\n"
+                        "Bot ko source group me add karo — phir bina "
+                        "`/login` chalega. Ya `/login` karke chalao.")
+                    return
                 _topics = None
             if _topics:
                 _tnames = ", ".join(t for _, t in _topics[:20])
@@ -12236,8 +12567,14 @@ async def message_dispatcher(client, message):
                 _st["topics"] = {t.lower(): tid for tid, t in _topics}
                 _st["topic_names"] = _tnames
                 USER_STATES[user_id] = _st
+                _mode_note180 = (
+                    "\n✅ **Login nahi chahiye** — `extract` par bot "
+                    "destination folders me direct forward karega "
+                    "(destination me bot admin hona chahiye).\n"
+                    if _ub is None and _is_pub else "")
                 await message.reply_text(
-                    f"📂 **Folder wala group hai** (`{_cname}`). Folders: `{_tnames}`\n\n"
+                    f"📂 **Folder wala group hai** (`{_cname}`). Folders: `{_tnames}`\n"
+                    f"{_mode_note180}\n"
                     "**Kya karna hai?**\n"
                     "• `extract` — Files apne chat/dest me niklegi (batch jaisa)\n"
                     "• `clone` — Naya PRIVATE group banega, folders ke saath copy hoga\n\n"
@@ -12286,6 +12623,16 @@ async def message_dispatcher(client, message):
         else:
             await message.reply_text("❌ `extract` ya `clone` likho.")
             return
+        # v180: clone ka naya group login account se banta hai; public
+        # group bina login chalana hai to extract + existing dest chalega.
+        if _mode == "clone" and USER_STATES[user_id].get("is_public") \
+                and await get_userbot(user_id) is None:
+            await message.reply_text(
+                "❌ **Clone ka naya group login account se banega.**\n"
+                "Bina `/login` public folder copy ke liye `extract` likho — "
+                "bot destination folders me direct forward karega "
+                "(destination me bot admin hona chahiye).")
+            return
         USER_STATES[user_id]["mode"] = _mode
         USER_STATES[user_id]["step"] = "WAITING_FOLDER"
         _tnames = USER_STATES[user_id].get("topic_names", "")
@@ -12314,6 +12661,18 @@ async def message_dispatcher(client, message):
                 return
         USER_STATES[user_id]["only_topic"] = _only
         USER_STATES[user_id]["folder_name"] = _folder
+        # v180: bina-login public extract ke liye existing destination
+        # chahiye. Settings/auto dest kuch na ho to range maang kar
+        # timepass nahi — pehle bot-admin dest setup ka saaf message do.
+        if (USER_STATES[user_id].get("mode") == "extract"
+                and USER_STATES[user_id].get("is_public")
+                and await get_userbot(user_id) is None
+                and not get_settings(user_id).get("chat_id")
+                and not _auto_dest_existing(user_id, "group")[0]
+                and not _auto_dest_existing(user_id, "channel")[0]):
+            USER_STATES.pop(user_id, None)
+            await message.reply_text(_public_dest_setup_text180())
+            return
         # v134: dest banane se PEHLE poochho — group ya channel?
         # (clone mode me dest hamesha group hota hai; settings me dest
         # fix ho to bhi sawal nahi)
@@ -12411,6 +12770,15 @@ async def message_dispatcher(client, message):
         # channel (pehle wala rule).
         _set_dest = get_settings(user_id).get("chat_id")
         if _st.get("mode") == "clone":
+            # v180: clone ka naya group login account se banega. Public
+            # group bina login chalana hai to extract wala rasta hai.
+            if _is_pub and await get_userbot(user_id) is None:
+                USER_STATES.pop(user_id, None)
+                await message.reply_text(
+                    "❌ **Clone ka naya group login account se banega.**\n"
+                    "Bina `/login` public folder copy ke liye dobara chalao "
+                    "aur `extract` chuno — destination me bot admin rakho.")
+                return
             # v100: CLONE mode — naya private group banega (run_clone).
             USER_STATES.pop(user_id, None)
             _fold = _st.get("folder_name")
@@ -12450,9 +12818,12 @@ async def message_dispatcher(client, message):
             else:
                 _rs, _re = _start, _end
             _ub3 = await get_userbot(user_id)
-            if _ub3 is None:
-                await message.reply_text("❌ Group se nikalne ke liye pehle `/login` karo.")
+            # v180: public group bina user login chalega (bot actor);
+            # private group par login wali shart waisi hi hai.
+            if _ub3 is None and not _is_pub:
+                await message.reply_text("❌ Private group se nikalne ke liye pehle `/login` karo.")
                 return
+            _actor180 = _ub3 or client
             if _set_dest:
                 # v112: settings chat_id set hai — wahi dest hai. Type
                 # check karo: channel ho to folderwise nahi chalega, isliye
@@ -12460,25 +12831,53 @@ async def message_dispatcher(client, message):
                 # folderwise. ID hi galat ho to saaf error deke roko.
                 _sd_type = None
                 try:
-                    _sd = await _ub3.get_chat(_set_dest)
+                    _sd = await _actor180.get_chat(_set_dest)
                     _sd_type = _chat_type_str(_sd)
                 except Exception:
-                    await message.reply_text(
-                        "❌ Settings me jo chat ID hai wo khul nahi raha — ID galat hai ya tumhara account usme nahi hai.\n"
-                        "/settings se sahi ID dalo, ya hata do (phir auto group chalega).")
+                    if _ub3 is None:
+                        await message.reply_text(
+                            "❌ **Destination bot ko khul nahi raha.**\n"
+                            "Settings wale destination group/channel me is "
+                            "bot ko **admin** banao aur Chat ID check karo, "
+                            "phir dobara chalao. Login ki zaroorat nahi hai.")
+                    else:
+                        await message.reply_text(
+                            "❌ Settings me jo chat ID hai wo khul nahi raha — ID galat hai ya tumhara account usme nahi hai.\n"
+                            "/settings se sahi ID dalo, ya hata do (phir auto group chalega).")
                     return
+                if _ub3 is None:
+                    _dest_ok180, _dest_reason180, _ = \
+                        await _bot_dest_admin_check180(
+                            client, _set_dest,
+                            need_topics=("channel" not in _sd_type))
+                    if not _dest_ok180:
+                        await message.reply_text(
+                            "❌ **Destination me bot admin nahi hai**, isliye "
+                            "bina login folder copy nahi hogi.\n"
+                            f"Wajah: `{_dest_reason180}`\n"
+                            "Destination me is bot ko **admin** banao"
+                            + (" (Manage Topics permission ke saath)"
+                               if "channel" not in _sd_type else "")
+                            + ", phir dobara chalao.")
+                        return
                 if "channel" in _sd_type:
                     _brs = _rs if _rs is not None else 1
                     _bre = _re
                     if _bre is None:
                         try:
-                            async for _m in _ub3.get_chat_history(_src, limit=1):
+                            async for _m in _actor180.get_chat_history(_src, limit=1):
                                 _bre = _m.id
                                 break
                         except Exception:
                             _bre = None
                         if not _bre:
-                            await message.reply_text("❌ History nahi mili — source check karo, phir dobara Start Forwarding se karo.")
+                            if _ub3 is None:
+                                await message.reply_text(
+                                    "❌ **Bot source ki history nahi padh pa raha.**\n"
+                                    "Bot ko source public group me add karo, "
+                                    "ya `/login` karke chalao.")
+                            else:
+                                await message.reply_text("❌ History nahi mili — source check karo, phir dobara Start Forwarding se karo.")
                             return
                     if _st.get("is_group"):
                         # v149: group -> channel folder-header mode
@@ -12516,6 +12915,8 @@ async def message_dispatcher(client, message):
                         "old_id": _old_gid, "old_title": _old_gtitle,
                         "src": _src, "is_pub": _is_pub,
                         "rs": _rs, "re": _re, "fold": _fold,
+                        "is_group": _st.get("is_group"),
+                        "folder_name": _st.get("folder_name"),
                         "name": _st.get("name"),
                     }
                     await message.reply_text(
@@ -12531,6 +12932,11 @@ async def message_dispatcher(client, message):
                              InlineKeyboardButton("🆕 Naya banao", callback_data="dest_new")],
                         ]),
                     )
+                    return
+                if _ub3 is None:
+                    # v180: naya destination group bot nahi bana sakta;
+                    # existing bot-admin dest set karne ka saaf message do.
+                    await message.reply_text(_public_dest_setup_text180())
                     return
                 _gid, _gnew, _gtitle = await _get_or_create_auto_group(
                     client, _ub3, user_id, _st.get("name"))
@@ -12600,10 +13006,13 @@ async def message_dispatcher(client, message):
                               " (settings chat ID)")
             else:
                 _ub2 = await get_userbot(user_id)
-                if _ub2 is not None:
+                # v180: purana auto channel public source ke liye bina
+                # user login bhi chalega (bot wahan admin hota hai);
+                # naya channel banana ho tabhi login lagega.
+                _old_cid, _old_ctitle = _auto_dest_existing(user_id, "channel")
+                if _ub2 is not None or (_old_cid and _is_pub):
                     # v123: pehle se auto channel bana ho to POOCHO — purana
                     # use karun ya naya banaun? (naya source ke naam se banega)
-                    _old_cid, _old_ctitle = _auto_dest_existing(user_id, "channel")
                     if _old_cid:
                         USER_STATES[user_id] = {
                             "step": "WAITING_DEST_CHOICE", "kind": "channel",
@@ -12631,12 +13040,28 @@ async def message_dispatcher(client, message):
                             ]),
                         )
                         return
+                    if _ub2 is None:
+                        await message.reply_text(
+                            "❌ **Naya destination channel login account se banega.**\n"
+                            "Bina `/login` public copy ke liye purana wala "
+                            "destination chuno, ya settings me bot-admin "
+                            "destination ki Chat ID set karo.")
+                        if _free_charged_entry:
+                            _free_refund(user_id, _free_charged_entry)
+                        return
                     _dest_override, _auto_new, _auto_title = await _get_or_create_auto_dest(
                         client, _ub2, user_id, _st.get("name"))
                     if _dest_override:
                         _auto_line = (f"\n📂 {_fancy('Dest Channel')}: `{_auto_title}`"
                                       f" (bot admin ✅, pin-copy ON)"
                                       + (" — naya banaya" if _auto_new else " — wahi purana"))
+                elif _st.get("is_forum") and _is_pub:
+                    # v180: folder wala public group personal chat me flat
+                    # nahi jayega — bot-admin destination setup maango.
+                    await message.reply_text(_public_dest_setup_text180())
+                    if _free_charged_entry:
+                        _free_refund(user_id, _free_charged_entry)
+                    return
                 else:
                     _auto_line = ("\nℹ️ Auto channel ke liye `/login` karo — "
                                   "is baar personal chat me bhej raha hun.")
