@@ -609,7 +609,17 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # par saare part tasks cancel karke unka rukna confirm hota hai, phir
 # hi agli file shuru hogi. Timeout retry usi jam session ki jagah
 # dusre pool session se hoga. Upload workers par bhi wahi safai.
-VERSION = "v187"  # v187: stall cascade fix — orphan parts band
+# v188 LOG COPY FIX: lecture log group me nahi ja rahe the. Topic
+# send fail hone par General fallback nahi tha (fast path + batch),
+# ab topic fail = General me copy pakki try hogi. LOG_GROUP_ID env
+# link/quote wale format me bhi chalega. Startup par log group
+# check hoga — env na ho ya bot admin/member na ho to owner ko
+# bot DM me saaf warning jayegi, chup-chaap band nahi rahega.
+# v189 PAUSE DIKHANA: batch pause me atka tha par card par WORKING
+# dikh raha tha, user ko laga bot band ho gaya. Ab pause ho to card
+# par bada PAUSED + /unpause wala note dikhega, log me bhi line
+# aayegi. v188 log-copy fix bhi isme shamil hai.
+VERSION = "v189"  # v189: PAUSED card par saaf + v188 log copy fix
 _BOT_START_TIME = time.time()  # v177: /stats uptime ke liye
 ORDER_RETRY_ATTEMPTS = 3  # v174: fail file wahi ruk kar kul itni baar try hogi
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
@@ -711,8 +721,14 @@ def _log_group_id_from_env(_v):
     # kare to uske users ki files bhi wahi jati — privacy dikkat thi.)
     if _v is None or str(_v).strip() == "":
         return None
+    _t = str(_v).strip().strip('"').strip("'")
+    # v188: t.me/c/<id>/... link dala ho to wahi se -100 wala ID nikalo
+    if "t.me/c/" in _t:
+        _part = _t.split("t.me/c/", 1)[1].split("/")[0].strip()
+        if _part.isdigit():
+            return int("-100" + _part)
     try:
-        return int(str(_v).strip()) or None
+        return int(_t) or None
     except ValueError:
         print(f"❌ START NAHI HOGA — env LOG_GROUP_ID ki value galat hai: {_v!r} "
               "(sirf number hona chahiye).", flush=True)
@@ -1457,6 +1473,9 @@ async def _wait_if_paused(uid, cancel_event=None):
     """v142: user ne /pause kiya ho to file boundary par ruko.
     /unpause ya /cancel aate hi aage badho."""
     _paused_load()  # v143: restart ke baad wala pause bhi yaad rahe
+    if uid in PAUSED_USERS:
+        # v189: pause chup-chaap na rahe — log me saaf line
+        print("[PAUSE] batch pause me ruka hai — /unpause bhejne par chalega", flush=True)
     while uid in PAUSED_USERS:
         if cancel_event is not None and cancel_event.is_set():
             return
@@ -2487,6 +2506,11 @@ def _status_card_text(stats, title="PRO TURBO TRANSFER"):
     _ul_active = bool(_ul_total and _ul_done < _ul_total and _ul_age <= 20)
     _dl_active = bool(_dl_total and _dl_done < _dl_total and _dl_age <= 20)
     _extra = []
+    _paused189 = getattr(stats, "uid", None) in PAUSED_USERS
+    if _paused189:
+        # v189: pause ho to sabse upar saaf dikhao, WORKING ke peeche
+        # chhupa na rahe — /unpause se chalega.
+        _extra.append("⏸ : PAUSED — chalane ke liye /unpause bhejo")
     if fail or skipped:
         _extra.append(f"❌ : {fail} fail | {skipped} skip")
     _act = getattr(stats, "activity", "") or ""
@@ -2519,7 +2543,8 @@ def _status_card_text(stats, title="PRO TURBO TRANSFER"):
     # v185: transfer na chal raha ho (scan/direct copy) tab bhi
     # ek hi bar — poore kaam ka %, size ki jagah files ka hisaab.
     return _progress_card_text(
-        "WORKING", "⚡", _folder,
+        "PAUSED" if _paused189 else "WORKING",
+        "⏸" if _paused189 else "⚡", _folder,
         _act_short if (_act and len(_act) <= 34) else (_act[:31] + "..." if _act else "—"),
         done, total, 0, stats=stats, extra_lines=_extra,
         size_text=f"{done} files | {total} files",
@@ -4395,11 +4420,20 @@ async def _fast_group_copy(client, group_id, topic_id, kind, file_id, cap, info)
         if not ok:
             try:
                 peer = await client.resolve_peer(group_id)
-                await _raw_send_to_topic(
+                ok = await _raw_send_to_topic(
                     client, peer, topic_id, kind,
                     file_id=file_id, caption=cap, info=info)
             except Exception as e:
                 print(f"Group file_id send failed: {e}", flush=True)
+        if not ok:
+            # v188: topic purana/band ho to lecture gayab na ho —
+            # General me copy bhejo.
+            try:
+                await _send_by_file_id(client, group_id, kind,
+                                       file_id, cap, info)
+                print("[LOG] topic fail, General me copy gayi", flush=True)
+            except Exception as e:
+                print(f"[LOG] General copy bhi fail: {e}", flush=True)
     else:
         # topic nahi bana to General me bhejo (fallback)
         try:
@@ -4975,6 +5009,16 @@ async def upload_one(client, userbot, uid, dest_chat, topic_id, status_msg, info
                         ok = await _raw_send_to_topic(
                             client, peer, topic_id, send_kind,
                             file_path=fp, caption=cap, info=info, thumb=th)
+                    if not ok:
+                        # v188: topic fail = General me copy_message
+                        # (dobara upload nahi, sent file se copy).
+                        try:
+                            await client.copy_message(
+                                group_id, dest_chat, sent_msg.id)
+                            ok = True
+                            print("[LOG] topic fail, General me copy gayi", flush=True)
+                        except Exception as _ge188:
+                            print(f"[LOG] General copy bhi fail: {_ge188}", flush=True)
                     if not ok:
                         print("Group topic log copy fail — personal delivery ho gayi hai, aage badh rahe hain", flush=True)
                 except Exception as e:
@@ -14146,6 +14190,40 @@ async def main():
     print("👉 LOG GROUP COPY: " + ("ON — har file user ke naam wale folder me alag se bhi jayegi"
           if LOG_GROUP_ID else
           "OFF — env me LOG_GROUP_ID set karo, tabhi log folder me copy jayegi"), flush=True)
+    # v188: log group sach me chal raha hai ya nahi, startup par hi
+    # pakka karo. Problem ho to owner ko DM me saaf warning — pehle
+    # lecture chup-chaap gayab hote the, pata hi nahi chalta tha.
+    async def _log_group_check188():
+        _warn = None
+        if not LOG_GROUP_ID:
+            _warn = ("⚠️ **Log copy BAND hai** — Koyeb env me "
+                     "`LOG_GROUP_ID` set nahi hai, isliye lecture log "
+                     "group me nahi ja rahe. Env me log group ki ID "
+                     "daal kar redeploy karo.")
+        else:
+            try:
+                await app.get_chat(LOG_GROUP_ID)
+                _mem = await app.get_chat_member(LOG_GROUP_ID, me.id)
+                _st = str(getattr(_mem, "status", "")).lower()
+                if "administrator" in _st or "owner" in _st:
+                    print("👉 LOG GROUP CHECK: OK — bot log group me admin hai, lecture jayenge", flush=True)
+                else:
+                    _warn = ("⚠️ **Log copy me dikkat hai** — bot log "
+                             "group me admin nahi hai. Bot ko log group "
+                             "me admin banao, warna lecture nahi jayenge.")
+                    print(f"👉 LOG GROUP CHECK: FAIL — bot admin nahi (status {_st})", flush=True)
+            except Exception as _e188:
+                _warn = ("⚠️ **Log copy me dikkat hai** — bot log group "
+                         "tak pahunch nahi pa raha. Bot ko log group me "
+                         "add karke admin banao, aur `LOG_GROUP_ID` "
+                         "sahi hai ya nahi check karo.")
+                print(f"👉 LOG GROUP CHECK: FAIL — {_e188}", flush=True)
+        if _warn and OWNER_ID:
+            try:
+                await app.send_message(OWNER_ID, _warn)
+            except Exception:
+                pass
+    asyncio.create_task(_log_group_check188())
     # v88: TRANSFER BAND — user ne video wala direct upload wapas maanga
     # (instant nahi, uploading complete hote hi delivery). Isliye startup
     # me transfer ON ka dawa nahi, direct upload mode dikhega.
