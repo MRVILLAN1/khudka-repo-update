@@ -602,7 +602,7 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # (3) login/premium change par backup upload ka wait hoga;
 # (4) backup file search se milegi (busy group me history 100 se
 # bahar ja sakti thi). Baaki sab v167 jaisa.
-VERSION = "v180"  # v180: public folder group bina user login (bot direct forward, owner SESSION_STRING sirf folder-list fallback) + dest bot-admin check
+VERSION = "v181"  # v181: public group par folder-wise/batch sawal, dedup mode-alag, khali ID dedup-mark band, source access preflight, skip wajah report
 _BOT_START_TIME = time.time()  # v177: /stats uptime ke liye
 ORDER_RETRY_ATTEMPTS = 3  # v174: fail file wahi ruk kar kul itni baar try hogi
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
@@ -1712,8 +1712,13 @@ _COPIED_CACHE = [None]
 _COPIED_DIRTY = [0]
 
 
-def _dedup_key(uid, src, dest):
-    return f"{uid}|{src}|{dest}"
+def _dedup_key(uid, src, dest, mode="batch"):
+    # v181: flat batch aur folder-wise copy ka dedup alag rakho. Pehle
+    # ek hi key thi — flat batch (ya sab-skip run) ke marks folder-wise
+    # copy ko bhi rok dete the, isliye folders bane hi nahi aur sab skip
+    # ho gaya. Mode alag hote hi purane zeherile marks naye mode ko
+    # nahi rokenge.
+    return f"{uid}|{mode}|{src}|{dest}"
 
 
 def _copied_load():
@@ -2194,6 +2199,9 @@ class BatchStats:
         self._ok_counted = 0  # v177: daily counter me kitna jud chuka
         self.fail = 0
         self.skipped = 0  # v173: completion report ke liye
+        self.skip_empty = 0  # v181: khali/deleted/service skip
+        self.skip_duplicate = 0  # v181: pehle copy ho chuki (dedup) skip
+        self.skip_other = 0  # v181: folder-filter/skip-folder wagera
         self.failed_ids = []  # v142
         self.start = time.time()
         self.lock = asyncio.Lock()
@@ -2481,6 +2489,21 @@ def _completion_text(stats, title="Transfer Complete!"):
         f"❌ {stats.fail}  ⏭ {getattr(stats, 'skipped', 0)}",
         f"**__Total time:__** {time_formatter(int(_elapsed) * 1000)}",
     ]
+    _sk181 = getattr(stats, "skipped", 0) or 0
+    if _sk181:  # v181: skip ki wajah saaf dikhao
+        _se181 = getattr(stats, "skip_empty", 0) or 0
+        _sd181 = getattr(stats, "skip_duplicate", 0) or 0
+        _so181 = getattr(stats, "skip_other", 0) or 0
+        if _se181 + _sd181 + _so181 < _sk181:
+            _so181 += _sk181 - (_se181 + _sd181 + _so181)
+        _parts181 = []
+        if _se181:
+            _parts181.append(f"khali/deleted `{_se181}`")
+        if _sd181:
+            _parts181.append(f"duplicate (pehle copy) `{_sd181}`")
+        if _so181:
+            _parts181.append(f"dusra/folder `{_so181}`")
+        body.append("⏭ **__Skip wajah:__** " + " • ".join(_parts181))
     _failed = sorted({int(x) for x in getattr(stats, "failed_ids", [])})
     if _failed:  # reh gayi files report me saaf, numberwise
         _shown = ", ".join(str(x) for x in _failed[:20])
@@ -5331,6 +5354,46 @@ async def _resolve_batch_source(client, userbot, chat_id):
     return chat, is_public, bool(getattr(chat, "is_forum", False))
 
 
+async def _reader_can_read181(reader, src_chat, sample_id=None):
+    """v181: reader source ke asli messages padh sakta hai ya nahi.
+    Bot public group ka member na ho to get_messages khali lautata hai
+    aur purana code un sab ko 'khali ID' gin kar skip + dedup-mark kar
+    deta tha (2402 me 0 copy wala case). History/sample me ek bhi
+    asli message mile to readable hai."""
+    if reader is None:
+        return False
+    try:
+        async for _m181 in reader.get_chat_history(src_chat, limit=20):
+            if _m181 and not getattr(_m181, "empty", False):
+                return True
+    except Exception as _e181:
+        print(f"[ACCESS181] history probe fail: {_e181}", flush=True)
+    if sample_id:
+        try:
+            _m181 = await reader.get_messages(src_chat, int(sample_id))
+            if isinstance(_m181, list):
+                return any(_x and not getattr(_x, "empty", False)
+                           for _x in _m181)
+            return bool(_m181 and not getattr(_m181, "empty", False))
+        except Exception as _e181:
+            print(f"[ACCESS181] sample probe fail: {_e181}", flush=True)
+    return False
+
+
+async def _bot_is_member181(bot_client, src_chat):
+    """v181: bot source ka member/admin hai ya nahi (unknown par None)."""
+    try:
+        _me181 = await bot_client.get_me()
+        _mem181 = await bot_client.get_chat_member(src_chat, _me181.id)
+        _st181 = getattr(getattr(_mem181, "status", None), "value",
+                         getattr(_mem181, "status", ""))
+        return str(_st181).lower() in (
+            "owner", "administrator", "creator", "member", "restricted")
+    except Exception as _e181:
+        print(f"[ACCESS181] bot membership check fail: {_e181}", flush=True)
+        return None
+
+
 def _dest_kind_question():
     """v134: dest banane se PEHLE ka sawal — group banau ya channel?
     User ki demand: batch nikalte time bot khud decide karke channel
@@ -5352,6 +5415,53 @@ def _dest_kind_kb():
         [InlineKeyboardButton("📂 Group (folderwise)", callback_data="destkind_group"),
          InlineKeyboardButton("📢 Channel (folder naam pin)", callback_data="destkind_channel")],
     ])
+
+
+def _folder_mode_kb181():
+    """v181: public group par folder-wise ya batch — button wala sawal."""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📂 Folder-wise copy",
+                              callback_data="foldermode_folder")],
+        [InlineKeyboardButton("📦 Batch copy",
+                              callback_data="foldermode_batch")],
+    ])
+
+
+def _apply_folder_mode181(uid, choice):
+    """v181: folder-mode choice state me lagao.
+    Returns (text, keyboard_or_None) ya (None, None) agar state purani hai.
+    Folder-wise: mode=extract + dest group, range me `all` = saare
+    folders ki poori history. Batch: flat batch, folder-clone wala
+    rasta bilkul nahi chalega (copy_mode=batch guard)."""
+    _st181 = USER_STATES.get(uid) or {}
+    if _st181.get("step") != "WAITING_FOLDER_MODE":
+        return None, None
+    if choice == "folder":
+        _st181["mode"] = "extract"
+        _st181["copy_mode"] = "folder"
+        _st181["folder_name"] = "all"
+        _st181["only_topic"] = None
+        _st181["dest_kind"] = "group"
+        _st181["step"] = "WAITING_RANGE"
+        USER_STATES[uid] = _st181
+        return (
+            "📂 **Folder-wise copy chuna hai.**\n"
+            "Destination me wahi folders banege, har folder ke lecture "
+            "usi folder me direct forward honge (bina login, destination "
+            "me bot admin hona chahiye).\n\n"
+            + _range_prompt(_st181)
+            + "\n\n💡 `all` likho to **saare folders ki poori history** "
+              "folder-wise copy hogi."), None
+    _st181["mode"] = "batch"
+    _st181["copy_mode"] = "batch"
+    _st181["folder_name"] = None
+    _st181["only_topic"] = None
+    _st181["dest_kind"] = "channel"
+    _st181["step"] = "WAITING_RANGE"
+    USER_STATES[uid] = _st181
+    return (
+        "📦 **Batch copy chuna hai** (bina folder, flat).\n\n"
+        + _range_prompt(_st181)), None
 
 
 def _range_prompt(st):
@@ -5612,7 +5722,7 @@ async def _resume_dest_choice(client, query, choice):
         uid,
         f"🔥 𝐏𝐑𝐎 𝐓𝐔𝐑𝐁𝐎 𝐓𝐑𝐀𝐍𝐒𝐅𝐄𝐑 𝐏𝐈𝐏𝐄𝐋𝐈𝐍𝐄 🔥\nBatch started — `{ctx.get('total', 0)}` items.{_auto_line}"
     )
-    if ctx.get("is_group"):
+    if ctx.get("is_group") and ctx.get("copy_mode") != "batch":  # v181
         # v149: group -> channel folder-header mode
         _fold149 = ctx.get("folder_name")
         if (_fold149 or "").lower() in ("all", "sab", "all folders"):
@@ -5712,6 +5822,46 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
     else:
         fetch_client = userbot
 
+    # v181: source-access preflight — bot public group ka member na ho
+    # to har get_messages khali aata hai aur purana code 2402 IDs ko
+    # 'khali' gin kar skip + dedup-mark kar deta tha (0 copy). Pehle
+    # pakka karo ki fetch wala account asli message padh sakta hai;
+    # bot na padh paye to login account, wo bhi na ho aur bot member
+    # bhi na ho to saaf wajah dekar ruko — sab-skip wala jhootha
+    # 'Transfer Complete' nahi aayega.
+    if is_public and not await _reader_can_read181(
+            fetch_client, src_chat, sample_id=end_id):
+        _alt181 = None
+        if userbot is not None and fetch_client is client and \
+                await _reader_can_read181(userbot, src_chat,
+                                          sample_id=end_id):
+            _alt181 = userbot
+        if _alt181 is not None:
+            print("[ACCESS181] bot source nahi padh paya — login "
+                  "account se fetch hoga", flush=True)
+            fetch_client = _alt181
+        elif fetch_client is client and \
+                await _bot_is_member181(client, src_chat) is False:
+            await client.send_message(
+                owner_id,
+                "❌ **Bot source group ke messages nahi padh pa raha.**\n"
+                "Bot source group ka member nahi hai, isliye har ID khali "
+                "dikhti hai aur kuch copy nahi hota.\n"
+                "Bot ko **source group me add** karo, ya `/login` karke "
+                "chalao — phir dobara try karo. Abhi kuch copy/skip "
+                "nahi hua hai.")
+            await safe_edit(
+                status_msg,
+                "❌ Bot source nahi padh pa raha — bot ko source group "
+                "me add karo ya /login karo.")
+            if free_charged:
+                _free_refund(owner_id, free_charged)  # v181
+            return
+        else:
+            print("[ACCESS181] preflight me asli message nahi mila, "
+                  "par bot member hai/unknown hai — range sach me "
+                  "khali ho sakta hai, batch chalega", flush=True)
+
     ids = range(start_id, end_id + 1)  # v172: list nahi, range object
     total = len(ids)
     _batch_save_progress(owner_id, src_chat, start_id, end_id, start_id - 1, public_fast,
@@ -5739,7 +5889,7 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
     # Settings: agar user ne chat ID set kiya hai to files wahi jayengi.
     # v101: dest_override (auto-dest channel) ho to wahi pehle chalega.
     dest_chat = dest_override or get_settings(owner_id)["chat_id"] or owner_id
-    _dedup_k = _dedup_key(owner_id, src_chat, dest_chat)  # v139
+    _dedup_k = _dedup_key(owner_id, src_chat, dest_chat, mode="batch")  # v181
     # Log group me user ke naam ka folder (topic) banao
     topic_id = await get_or_create_topic(userbot, owner_id)
     # v50: user ne jo link diya, wo uske folder me record ho jaye
@@ -5750,6 +5900,8 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
     _pinned_n = 0
     # v98: folder filter par dusre folder ke messages skip honge.
     _skipped_n = 0
+    _skip_empty_n181 = 0  # v181: skip wajah counters
+    _skip_dup_n181 = 0
     peer_msg = (
         "❌ Channel not found.\n"
         "• Join it with the logged-in account\n"
@@ -5826,8 +5978,11 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
             stats.activity = f"🔍 Scan ho raha hai... {i}/{len(ids)} IDs"
             stats.activity_time = time.time()
             fetched = await _fetch_chunk(fetch_client, src_chat, chunk)
-            if (fetched is None or fetched == "BREAK") and is_public \
-                    and userbot and fetch_client is client:
+            # v181: khali dict bhi access-fail ho sakta hai (bot member
+            # nahi/privacy) — login account se ek baar pakka kar lo,
+            # warna asli files 'khali ID' gin kar skip ho jayengi.
+            if (fetched is None or fetched == "BREAK" or fetched == {}) \
+                    and is_public and userbot and fetch_client is client:
                 # v175: public group/channel bot ko na dikhe to
                 # user ke account se fetch karo, batch fail na ho
                 _alt175 = await _fetch_chunk(userbot, src_chat, chunk)
@@ -5835,6 +5990,30 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
                     print("[PUBLIC] bot se fetch fail, userbot se chalega", flush=True)
                     fetch_client = userbot
                     fetched = _alt175
+            # v181: pehla bada hissa poora khali aaye aur bot source
+            # history bhi na padh paye to ye access ki dikkat hai,
+            # khali IDs nahi — sab-skip karke 'complete' mat dikhao.
+            if (fetched == {} and is_public and fetch_client is client
+                    and not userbot and stats.ok == 0
+                    and total > len(chunk)
+                    and not await _reader_can_read181(
+                        client, src_chat, sample_id=chunk[-1])):
+                await client.send_message(
+                    owner_id,
+                    "❌ **Bot source group ke messages nahi padh pa raha.**\n"
+                    "Isliye har ID khali dikh rahi hai — kuch copy nahi "
+                    "hua aur koi ID skip-mark bhi nahi hui.\n"
+                    "Bot ko **source group me add** karo, ya `/login` "
+                    "karke chalao, phir dobara try karo.")
+                await safe_edit(
+                    status_msg,
+                    "❌ Bot source nahi padh pa raha — bot ko source "
+                    "group me add karo ya /login karo.")
+                if free_charged:
+                    _free_refund(owner_id, free_charged)  # v181
+                    free_charged = 0
+                cancel_event.set()
+                break
             if fetched == "BREAK":
                 await client.send_message(
                     owner_id,
@@ -5872,11 +6051,14 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
                         _drop_holder(holders, pending_holder)
                         pending_holder = None
                 _skipped_n += len(chunk)
+                _skip_empty_n181 += len(chunk)  # v181
                 stats.skipped = _skipped_n
+                stats.skip_empty = _skip_empty_n181  # v181
                 async with stats.lock:
                     stats.done += len(chunk)
-                for _m176 in chunk:
-                    _dedup_mark(_dedup_k, _m176)
+                # v181: khali ID ko dedup-mark NAHI karenge — access
+                # ki dikkat se khali dikhi asli file hamesha ke liye
+                # skip ho jati thi.
                 _set_activity(
                     stats,
                     f"⏭️ Khali ID skip ho rahe hain ({len(chunk)} khali, "
@@ -5982,8 +6164,12 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
                             stats.done += len(chunk)
                             stats.ok += len(_fwd_ids)
                         _skipped_n += _svc_n
+                        _skip_empty_n181 += _svc_n  # v181
                         stats.skipped = _skipped_n  # v173
-                        for _m142 in chunk:
+                        stats.skip_empty = _skip_empty_n181  # v181
+                        # v181: sirf jo file sach me gayi wahi dedup-mark;
+                        # service/khali ID mark nahi hogi.
+                        for _m142 in _fwd_ids:
                             _dedup_mark(_dedup_k, _m142)
                         try:
                             _sent_ids142 = [getattr(_x, "id", None) for _x in _sent_all]
@@ -6056,11 +6242,12 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
                             _drop_holder(holders, pending_holder)
                             pending_holder = None
                     _skipped_n += len(_run176)
+                    _skip_empty_n181 += len(_run176)  # v181
                     stats.skipped = _skipped_n
+                    stats.skip_empty = _skip_empty_n181  # v181
                     async with stats.lock:
                         stats.done += len(_run176)
-                    for _rm176 in _run176:
-                        _dedup_mark(_dedup_k, _rm176)
+                    # v181: khali ID dedup-mark nahi hogi (upar wali wajah)
                     _set_activity(
                         stats,
                         f"⏭️ Khali ID skip ho rahe hain ({len(_run176)} khali, "
@@ -6089,7 +6276,9 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
                             stats.ok += 1
                     if mid not in _bulk_ok_ids:
                         _skipped_n += 1
+                        _skip_dup_n181 += 1  # v181: duplicate skip
                         stats.skipped = _skipped_n  # v173
+                        stats.skip_duplicate = _skip_dup_n181  # v181
                     _batch_save_progress(owner_id, src_chat, start_id, end_id, mid, public_fast)
                     await _update_batch_status(status_msg, stats)
                     continue
@@ -6197,8 +6386,10 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
                 if info in ("SERVICE", "MISSING", "EMPTY"):  # v176
                     # v150: service/deleted message fail nahi, skipped hai
                     _skipped_n += 1
+                    _skip_empty_n181 += 1  # v181
                     stats.skipped = _skipped_n  # v173
-                    _dedup_mark(_dedup_k, mid)
+                    stats.skip_empty = _skip_empty_n181  # v181
+                    # v181: khali/service ID dedup-mark nahi hogi
                     async with stats.lock:
                         stats.done += 1
                     _batch_save_progress(owner_id, src_chat, start_id, end_id, mid, public_fast)
@@ -6504,6 +6695,10 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
         except Exception:
             pass
         stats.skipped = _skipped_n  # v173
+        stats.skip_empty = _skip_empty_n181  # v181
+        stats.skip_duplicate = _skip_dup_n181  # v181
+        stats.skip_other = max(0, _skipped_n - _skip_empty_n181
+                               - _skip_dup_n181)  # v181: folder-filter wagera
         _done_text = _completion_text(stats)  # v173: poori report + total time
         if _pinned_n:
             _done_text += f"\n📌 Pinned copy hue: `{_pinned_n}`"
@@ -8709,14 +8904,17 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
                 await message_reply(status_msg, "❌ Is range me koi message nahi mila — source ya range check karo.")
             return
         if _public_no_login180:
-            _history_ok180 = False
-            try:
-                async for _hm180 in userbot.get_chat_history(src_chat, limit=1):
-                    _history_ok180 = bool(_hm180)
-                    break
-            except Exception as _he180:
-                print(f"[PUBLIC180] bot history preflight fail: {_he180}",
+            # v181: sirf history ka ek message kaafi nahi — asli
+            # (non-empty) message padh sakna pakka karo, warna har
+            # window khali gin kar sab skip ho jata tha.
+            _history_ok180 = await _reader_can_read181(
+                userbot, src_chat, sample_id=_hi)
+            if not _history_ok180 and \
+                    await _bot_is_member181(client, src_chat) is True:
+                print("[ACCESS181] bot member hai par preflight khali — "
+                      "range sach me khali ho sakta hai, chalega",
                       flush=True)
+                _history_ok180 = True
             if not _history_ok180:
                 await message_reply(
                     status_msg,
@@ -8840,7 +9038,7 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
             "dest_channel": dest_channel,
             "only_topic": only_topic,
             "range_start": range_start, "range_end": range_end})
-        _dedup_k = _dedup_key(uid, src_chat, dest_id)  # v139
+        _dedup_k = _dedup_key(uid, src_chat, dest_id, mode=("folder-channel" if dest_channel else "folder"))  # v181
         # v167: LOG-GROUP COPY clone me bhi — har cloned file user ke
         # naam wale log folder me alag se bhi jayegi, purane bot jaisi.
         # Best-effort hai: copy fail ho to sirf log aayega, clone
@@ -8932,6 +9130,8 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
         _pinned_n = 0
         _hdr_state = {"n": 0}  # v149: channel me pin hue folder headers
         copied = failed = skipped = 0
+        _clone_skip_empty181 = 0  # v181: skip wajah counters
+        _clone_skip_dup181 = 0
         _failed_ids = []  # v143
         # v109: dest topic card ke counts ke liye BatchStats.
         _cstats = BatchStats(_total_ids, uid=uid)  # v173
@@ -8996,7 +9196,7 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
                 print(f"[CLONE] dest card plain fail: {e}", flush=True)
             return None
         async def _copy_buckets(_buckets, _ordered):
-            nonlocal copied, failed, skipped, _pinned_n, _dprog, _dmprog, _fwd_blocked179  # v179
+            nonlocal copied, failed, skipped, _pinned_n, _dprog, _dmprog, _fwd_blocked179, _clone_skip_empty181, _clone_skip_dup181  # v179/v181
 
             async def _copy_one_clone174(m, dest_tid, fname, key):
                 """v174: ek file apni numberwise jagah par hi jayegi.
@@ -9300,7 +9500,9 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
                         continue
                     if _is_empty_msg176(m):  # v176: khali/service turant skip
                         skipped += 1
+                        _clone_skip_empty181 += 1  # v181
                         _cstats.skipped = skipped
+                        _cstats.skip_empty = _clone_skip_empty181  # v181
                         _set_activity(
                             _cstats,
                             f"⏭️ Khali ID skip ho rahe hain (kul skip {skipped})")
@@ -9308,6 +9510,8 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
                     # v139: pehle se copy hua ID dobara mat copy karo
                     if _dedup_seen(_dedup_k, m.id):
                         skipped += 1
+                        _clone_skip_dup181 += 1  # v181: duplicate skip
+                        _cstats.skip_duplicate = _clone_skip_dup181  # v181
                         continue
                     await _wait_if_paused(uid, cancel_event)  # v142 /pause
                     if _gap_extra(uid):  # v144: clone me bhi smart gap
@@ -9350,7 +9554,7 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
             channel me likho + pin karo, phir us folder ki saari
             files oldest-first bhejo. Channel me har folder apne
             pinned naam ke neeche saaf alag dikhega, mix nahi hoga."""
-            nonlocal skipped
+            nonlocal skipped, _clone_skip_empty181  # v181
             # Pehle se pinned headers — resume/rerun par dobara na bane
             _existing_headers = set()
             try:
@@ -9396,7 +9600,9 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
                     _scan_seen += 1
                 if _empty_scan176:  # v176
                     skipped += _empty_scan176
+                    _clone_skip_empty181 += _empty_scan176  # v181
                     _cstats.skipped = skipped
+                    _cstats.skip_empty = _clone_skip_empty181  # v181
                     _set_activity(
                         _cstats,
                         f"⏭️ Khali ID skip ho rahe hain (kul skip {skipped})")
@@ -9557,7 +9763,9 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
                 _seen += 1
             if _empty_win176:  # v176
                 skipped += _empty_win176
+                _clone_skip_empty181 += _empty_win176  # v181
                 _cstats.skipped = skipped
+                _cstats.skip_empty = _clone_skip_empty181  # v181
                 _cstats.done = copied + failed + skipped
                 _set_activity(
                     _cstats,
@@ -9611,6 +9819,18 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
                      f"📦 {_dest_word}: `{_dest_label}`{_filt}\n"
                      f"📂 Folders: `{len(topic_titles) if topics else 1}`\n"
                      f"✅ Copied: `{copied}` | ❌ Failed: `{failed}` | ⏭️ Skipped: `{skipped}`")
+        if skipped:  # v181: skip ki wajah completion report me saaf
+            _cso181 = max(0, skipped - _clone_skip_empty181
+                          - _clone_skip_dup181)
+            _cparts181 = []
+            if _clone_skip_empty181:
+                _cparts181.append(f"khali/deleted `{_clone_skip_empty181}`")
+            if _clone_skip_dup181:
+                _cparts181.append(
+                    f"duplicate (pehle copy) `{_clone_skip_dup181}`")
+            if _cso181:
+                _cparts181.append(f"dusra/folder `{_cso181}`")
+            done_text += "\n⏭ Skip wajah: " + " • ".join(_cparts181)
         if _pinned_n:
             done_text += f"\n📌 Pinned copy hue: `{_pinned_n}`"
         if dest_channel and _hdr_state["n"]:
@@ -11461,6 +11681,33 @@ async def settings_callbacks(client, query):
         # v123: dest choice — purana dest ya naya banao.
         await _resume_dest_choice(client, query, "old" if data == "dest_old" else "new")
         return
+    if data in ("foldermode_folder", "foldermode_batch"):  # v181
+        _txt181, _kb181 = _apply_folder_mode181(
+            uid, "folder" if data == "foldermode_folder" else "batch")
+        if _txt181 is None:
+            try:
+                await query.answer(
+                    "Ye choice ab purani ho gayi — dobara shuru karo.",
+                    show_alert=True)
+            except Exception:
+                pass
+            return
+        try:
+            await query.answer()
+        except Exception:
+            pass
+        try:
+            await query.message.edit_text(
+                _txt181, parse_mode=enums.ParseMode.MARKDOWN,
+                reply_markup=_kb181)
+        except Exception:
+            try:
+                await client.send_message(
+                    uid, _txt181, parse_mode=enums.ParseMode.MARKDOWN,
+                    reply_markup=_kb181)
+            except Exception:
+                pass
+        return
     if data in ("destkind_group", "destkind_channel"):
         # v134: dest kind choice — group (folderwise) ya channel (flat).
         _st2 = USER_STATES.get(uid) or {}
@@ -12541,6 +12788,55 @@ async def message_dispatcher(client, message):
         _st["is_forum"] = _is_forum
         _st["is_group"] = _chat_type_str(_chat) in ("group", "supergroup")
         _ctype = "Public" if _is_pub else "Private"
+        # v181: PUBLIC group aate hi pehle poochho — folder-wise copy
+        # ya batch copy. Pehle ye sawal sirf tab aata tha jab
+        # chat.is_forum True mile aur folder list bhi mil jaye; bot
+        # member na ho to is_forum/list dono chhup sakte hain, isliye
+        # bot seedha Batch range maang leta tha, folder bante hi nahi
+        # the aur sab skip ho jata tha (2026-12-21 screenshot).
+        if _is_pub and (_is_forum or _st["is_group"]):
+            _topics181, _topic_err181 = await _list_topics_fallback180(
+                client, _cid, userbot=_ub, allow_owner=True)
+            _st["step"] = "WAITING_FOLDER_MODE"
+            _st["topics"] = ({t.lower(): tid for tid, t in _topics181}
+                             if _topics181 else {})
+            _st["topic_names"] = (", ".join(t for _, t in _topics181[:20])
+                                  if _topics181 else "")
+            _st["topic_error"] = _topic_err181 or ""
+            if _topics181:
+                _st["is_forum"] = True
+                _folder_line181 = f"Folders mile: `{_st['topic_names']}`"
+            elif _topics181 is None:
+                print(f"[BATCH181] public group folder list fail: "
+                      f"{_topic_err181}", flush=True)
+                _folder_line181 = (
+                    "⚠️ **Folder list confirm nahi hui.**\n"
+                    f"Wajah: `{_topic_err181}`\n"
+                    "Folder-wise chalana hai to bot ko source group me "
+                    "add karo (ya `/login` karo) — warna copy shuru "
+                    "hone par bot saaf wajah dekar rukega, sab-skip "
+                    "nahi hoga.")
+            else:
+                _folder_line181 = (
+                    "ℹ️ Folder list khali mili — group me topics nahi "
+                    "hain ya bot ko dikh nahi rahe. Folder-wise chuno "
+                    "to bhi copy folder mode me hi chalegi.")
+            USER_STATES[user_id] = _st
+            await message.reply_text(
+                f"📂 **Public group hai** (`{_cname}`).\n"
+                f"{_folder_line181}\n\n"
+                "**Kya karna hai?**\n"
+                "• 📂 **Folder-wise copy** — destination me wahi "
+                "folders banege, har folder ke lecture usi folder me "
+                "direct forward honge (bina login)\n"
+                "• 📦 **Batch copy** — bina folder, range ke hisaab "
+                "se flat copy\n\n"
+                "Button dabao, ya `folder` / `batch` likho.\n\n"
+                "**❌ Cancel:** `/cancel`",
+                parse_mode=enums.ParseMode.MARKDOWN,
+                reply_markup=_folder_mode_kb181(),
+            )
+            return
         if _is_forum:
             # v180: folder wale PUBLIC group par login ki shart nahi hai.
             # Folder list bot padhega; dikkat aaye to owner SESSION_STRING
@@ -12608,6 +12904,31 @@ async def message_dispatcher(client, message):
             "**❌ Cancel:** `/cancel`",
             parse_mode=enums.ParseMode.MARKDOWN,
         )
+        return
+
+    elif (
+        user_id in USER_STATES
+        and USER_STATES[user_id].get("step") == "WAITING_FOLDER_MODE"
+    ):
+        # v181: button ki jagah text se bhi folder/batch chalega.
+        _m181 = text.strip().lower()
+        if _m181 in ("folder", "folderwise", "folder-wise", "extract",
+                     "📂 folder-wise copy", "folders"):
+            _choice181 = "folder"
+        elif _m181 in ("batch", "📦 batch copy", "flat"):
+            _choice181 = "batch"
+        else:
+            await message.reply_text(
+                "👆 Upar wale button dabao — **📂 Folder-wise copy** ya "
+                "**📦 Batch copy** (ya `folder` / `batch` likho).",
+                parse_mode=enums.ParseMode.MARKDOWN,
+                reply_markup=_folder_mode_kb181())
+            return
+        _txt181, _kb181 = _apply_folder_mode181(user_id, _choice181)
+        if _txt181:
+            await message.reply_text(
+                _txt181, parse_mode=enums.ParseMode.MARKDOWN,
+                reply_markup=_kb181)
         return
 
     elif (
@@ -12800,8 +13121,11 @@ async def message_dispatcher(client, message):
             return
         # v134: user ne dest kind chuna ho to wahi chalega; na chuna ho
         # to purana rule (group source -> group, channel -> channel).
-        _want_group = (_st.get("dest_kind") == "group") or (
-            _st.get("dest_kind") is None and _st.get("is_group"))
+        # v181: user ne saaf Batch chuna ho to group-source hone par
+        # bhi folder-clone rasta nahi chalega — flat batch hi hoga.
+        _want_group = _st.get("copy_mode") != "batch" and (
+            (_st.get("dest_kind") == "group") or (
+                _st.get("dest_kind") is None and _st.get("is_group")))
         if _want_group and _st.get("mode") != "clone":
             # v103: GROUP source — apna PRIVATE forum group (ek ID = ek group),
             # folderwise copy (run_clone, dest reuse). Range + folder filter lagte hain.
@@ -12811,7 +13135,11 @@ async def message_dispatcher(client, message):
                 _fold = None
             _rt = (text or "").strip().lower()
             if _rt in ("all", "sab", "poora", "full"):
-                _rs = _st.get("preset_start")
+                # v181: folder-wise me `all` = saare folders ki poori
+                # history (1 se latest tak), preset topic/message ID
+                # se shuru karke pehle folders nahi chhodenge.
+                _rs = 1 if _st.get("copy_mode") == "folder" \
+                    else _st.get("preset_start")
                 _re = None
             elif _is_all:
                 _rs, _re = _start, None
@@ -13024,6 +13352,7 @@ async def message_dispatcher(client, message):
                             "only_topic": _st.get("only_topic"),
                             "is_group": _st.get("is_group"),
                             "folder_name": _st.get("folder_name"),
+                            "copy_mode": _st.get("copy_mode"),  # v181
                             "name": _st.get("name"),
                         }
                         await message.reply_text(
@@ -13069,7 +13398,8 @@ async def message_dispatcher(client, message):
         status_msg = await message.reply_text(
             f"🔥 𝐏𝐑𝐎 𝐓𝐔𝐑𝐁𝐎 𝐓𝐑𝐀𝐍𝐒𝐅𝐄𝐑 𝐏𝐈𝐏𝐄𝐋𝐈𝐍𝐄 🔥\nBatch started — `{total_files}` items.{_auto_line}"
         )
-        if _st.get("is_group") and _dest_override:
+        if _st.get("is_group") and _dest_override \
+                and _st.get("copy_mode") != "batch":  # v181
             # v149: group -> channel folder-header mode
             _fold149 = _st.get("folder_name")
             if (_fold149 or "").lower() in ("all", "sab", "all folders"):
