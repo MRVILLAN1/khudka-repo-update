@@ -619,7 +619,12 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # dikh raha tha, user ko laga bot band ho gaya. Ab pause ho to card
 # par bada PAUSED + /unpause wala note dikhega, log me bhi line
 # aayegi. v188 log-copy fix bhi isme shamil hai.
-VERSION = "v189"  # v189: PAUSED card par saaf + v188 log copy fix
+# v190 UPLOAD HANG FIX: 1.9GB file ka upload 2 ghante chup-chaap
+# atka raha — upload part par timeout hi nahi tha. Ab har part
+# 60s timeout, atke to dusre session se retry, aur upload
+# progress har ~20s log me dikhega. v189 PAUSED + v188 log fix
+# bhi isme shamil hain.
+VERSION = "v190"  # v190: upload timeout + session retry + progress log
 _BOT_START_TIME = time.time()  # v177: /stats uptime ke liye
 ORDER_RETRY_ATTEMPTS = 3  # v174: fail file wahi ruk kar kul itni baar try hogi
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
@@ -2777,7 +2782,8 @@ async def _fetch_with_warmup(user_client, src_chat, msg_id):
     """get_messages karo. Peer resolve na ho ('Peer id invalid') to dialogs
     sync karke peer cache warm karo aur ek baar retry karo."""
     try:
-        return await user_client.get_messages(src_chat, msg_id)
+        return await asyncio.wait_for(
+            user_client.get_messages(src_chat, msg_id), timeout=60)  # v190
     except PeerIdInvalid:
         pass
     except ValueError as e:
@@ -2785,10 +2791,11 @@ async def _fetch_with_warmup(user_client, src_chat, msg_id):
         if "Peer id invalid" not in str(e):
             raise
     try:
-        await user_client.get_dialogs(limit=500)
+        await asyncio.wait_for(user_client.get_dialogs(limit=500), timeout=60)  # v190 hang fix
     except Exception as e:
         print(f"dialog warmup failed: {e}", flush=True)
-    return await user_client.get_messages(src_chat, msg_id)
+    return await asyncio.wait_for(
+        user_client.get_messages(src_chat, msg_id), timeout=60)  # v190
 
 
 async def _fetch_chunk(user_client, src_chat, id_chunk):
@@ -2830,7 +2837,7 @@ async def _fetch_chunk(user_client, src_chat, id_chunk):
                 return None
             # Peer cache cold hai — dialogs sync karke warm karo, retry
             try:
-                await user_client.get_dialogs(limit=500)
+                await asyncio.wait_for(user_client.get_dialogs(limit=500), timeout=60)  # v190 hang fix
             except Exception as de:
                 print(f"dialog warmup failed: {de}", flush=True)
             last_err = e
@@ -3421,6 +3428,8 @@ async def _parallel_save_file(client, orig_save_file, path, file_id=None,
             queue.put_nowait(i)
         done_bytes = [0]
         failures = []
+        _up_start190 = time.time()
+        _up_last_log190 = [0.0]
         prog_lock = asyncio.Lock()
 
         async def _call_progress():
@@ -3436,7 +3445,8 @@ async def _parallel_save_file(client, orig_save_file, path, file_id=None,
                 except Exception:
                     pass
 
-        async def _worker(sess):
+        async def _worker(sess_idx):  # v190: session badal sakte hain
+            sess = sessions[sess_idx % len(sessions)]
             fp = open(path, "rb")
             try:
                 while True:
@@ -3449,13 +3459,28 @@ async def _parallel_save_file(client, orig_save_file, path, file_id=None,
                     tries = 0
                     while True:
                         try:
-                            await sess.invoke(
-                                _raw.functions.upload.SaveBigFilePart(
-                                    file_id=big_file_id, file_part=part,
-                                    file_total_parts=total_parts,
-                                    bytes=data),
-                                retries=2)  # v141
+                            # v190: part 60s me jawab na de to atka
+                            # mana jayega — pehle ye hamesha ke liye
+                            # chup-chaap hang ho jata tha.
+                            await asyncio.wait_for(
+                                sess.invoke(
+                                    _raw.functions.upload.SaveBigFilePart(
+                                        file_id=big_file_id, file_part=part,
+                                        file_total_parts=total_parts,
+                                        bytes=data),
+                                    retries=2),  # v141
+                                timeout=60)
                             break
+                        except (TimeoutError, asyncio.TimeoutError):
+                            tries += 1
+                            if tries > 4:
+                                raise
+                            # v190: dusre session se retry
+                            sess = sessions[(sess_idx + tries)
+                                            % len(sessions)]
+                            print(f"[UPLOAD-STALL] part {part}: 60s "
+                                  f"timeout, dusre session se retry "
+                                  f"{tries}/4", flush=True)
                         except FloodWait as e:
                             tries += 1
                             if tries > 6:
@@ -3471,6 +3496,17 @@ async def _parallel_save_file(client, orig_save_file, path, file_id=None,
                                 raise
                             await asyncio.sleep(2)
                     done_bytes[0] += len(data)
+                    # v190: upload progress log me bhi dikhe, taaki
+                    # atka hai ya chal raha hai saaf pata chale.
+                    _now190 = time.time()
+                    if _now190 - _up_last_log190[0] >= 20:
+                        _up_last_log190[0] = _now190
+                        _el190 = max(_now190 - _up_start190, 1)
+                        print(f"[UPLOAD] {done_bytes[0] * 100 // file_size}% "
+                              f"({done_bytes[0] // 1048576}/"
+                              f"{file_size // 1048576} MB, "
+                              f"{done_bytes[0] / _el190 / 1048576:.1f} MB/s)",
+                              flush=True)
                     await _call_progress()
             except Exception as e:
                 failures.append(e)
@@ -3487,9 +3523,8 @@ async def _parallel_save_file(client, orig_save_file, path, file_id=None,
               f"{_n_workers} workers", flush=True)
         # v187: cancel/fail par upload workers bhi peeche orphan na
         # chalein — sab cancel karke rukna confirm karo.
-        _up_tasks = [asyncio.create_task(
-            _worker(sessions[i % len(sessions)]))
-            for i in range(_n_workers)]
+        _up_tasks = [asyncio.create_task(_worker(i))
+                     for i in range(_n_workers)]  # v190
         try:
             await asyncio.gather(*_up_tasks)
         except BaseException:
@@ -5477,7 +5512,7 @@ async def _resolve_batch_source(client, userbot, chat_id):
             if _c is None:
                 continue
             try:
-                await _c.get_dialogs(limit=500)
+                await asyncio.wait_for(_c.get_dialogs(limit=500), timeout=60)  # v190 hang fix
                 chat = await _c.get_chat(chat_id)
                 if chat is not None:
                     break
