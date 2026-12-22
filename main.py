@@ -644,7 +644,7 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # v193: per-user settings (caption/thumbnail) + verification +
 # 8 parts option + worker bot + parallel files option.
 # v194: streaming transfer (default ON) + chat watch + UPI QR payment.
-VERSION = "v196"  # v196: streaming speed card par dikhegi (v195 parts cap 3 same)
+VERSION = "v197"  # v196: streaming speed card par dikhegi (v195 parts cap 3 same)
 _BOT_START_TIME = time.time()  # v177: /stats uptime ke liye
 ORDER_RETRY_ATTEMPTS = 3  # v174: fail file wahi ruk kar kul itni baar try hogi
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
@@ -6206,9 +6206,9 @@ async def _run_failed_retry(client, uid):
 
 
 async def _auto_resume_pending(client):
-    """v173: bot restart/redeploy ke baad jo batch/clone beech me chal
-    raha tha (running=True), wo apne aap wahi se aage badhega.
-    User ke khud roke hue kaam (running=False) auto nahi chalenge."""
+    """v197: auto-resume BAND (user ka order) — bot restart/redeploy
+    ke baad batch/clone apne aap nahi chalega. Sirf user ko suchna
+    jayegi Resume button ke saath; user dabaye tabhi wahi se chalega."""
     await asyncio.sleep(20)
     try:
         _data = _load_json(BATCH_RESUME_FILE, {})
@@ -6220,21 +6220,24 @@ async def _auto_resume_pending(client):
                         continue
                     _next = int(_e.get("last_done_id", 0)) + 1
                     _end = int(_e.get("end_id", 0))
-                    if _next > _end or _uid in ACTIVE_BATCHES or not _is_allowed(_uid):
+                    if _next > _end or _uid in ACTIVE_BATCHES:
                         continue
-                    _msg = await client.send_message(
-                        _uid, f"🔄 **Bot restart hua tha — batch auto-resume ho raha hai**\n"
-                              f"`{_next}` se `{_end}` tak, wahi se jahan ruka tha.")
-                    asyncio.create_task(run_batch(
-                        client, _uid, _e.get("src_chat"), _next, _end, _msg,
-                        public_fast=bool(_e.get("public_fast")),
-                        only_topic=_e.get("only_topic"),  # v173
-                        dest_override=_e.get("dest_override")))
-                    print(f"[AUTO-RESUME] batch uid={_uid} {_next}-{_end}", flush=True)
+                    await client.send_message(
+                        _uid,
+                        "⏸️ **Bot restart hua tha — batch ruka hua hai**\n"
+                        f"`{_next}` se `{_end}` tak bacha hai. "
+                        "Resume dabane par wahi se chalega.",
+                        reply_markup=InlineKeyboardMarkup([[
+                            InlineKeyboardButton(
+                                "▶️ Resume Batch",
+                                callback_data="resume_batch")]]))
+                    print(f"[RESUME-WAIT] batch uid={_uid} {_next}-{_end} "
+                          f"user ke Resume ka wait", flush=True)
                 except Exception as _ae:
-                    print(f"[AUTO-RESUME] batch fail: {_ae}", flush=True)
+                    print(f"[RESUME-WAIT] batch suchna fail: {_ae}",
+                          flush=True)
     except Exception as e:
-        print(f"[AUTO-RESUME] batch scan fail: {e}", flush=True)
+        print(f"[RESUME-WAIT] batch scan fail: {e}", flush=True)
     try:
         _cdata = _load_json(CLONE_RESUME_FILE, {})
         if isinstance(_cdata, dict):
@@ -6243,24 +6246,24 @@ async def _auto_resume_pending(client):
                     _uid = int(_uid_s)
                     if not isinstance(_e, dict) or not _e.get("running"):
                         continue
-                    if _uid in CLONE_ACTIVE or not _is_allowed(_uid):
+                    if _uid in CLONE_ACTIVE:
                         continue
-                    _msg = await client.send_message(
-                        _uid, "🔄 **Bot restart hua tha — folder copy auto-resume ho rahi hai**\n"
-                              "Jo copy ho chuka hai wo dedup se skip hoga, baaki wahi se aage badhega.")
-                    asyncio.create_task(run_clone(
-                        client, _uid, _e.get("src_chat"), _msg,
-                        only_topic=_e.get("only_topic"),
-                        range_start=_e.get("range_start"),
-                        range_end=_e.get("range_end"),
-                        dest_override=_e.get("dest_override"),
-                        dest_channel=_e.get("dest_channel")))
-                    print(f"[AUTO-RESUME] clone uid={_uid}", flush=True)
+                    await client.send_message(
+                        _uid,
+                        "⏸️ **Bot restart hua tha — folder copy ruki hui hai**\n"
+                        "Resume dabane par wahi se chalegi, jo copy ho "
+                        "chuka hai wo skip hoga.",
+                        reply_markup=InlineKeyboardMarkup([[
+                            InlineKeyboardButton(
+                                "▶️ Resume",
+                                callback_data="resume_clone")]]))
+                    print(f"[RESUME-WAIT] clone uid={_uid} "
+                          f"user ke Resume ka wait", flush=True)
                 except Exception as _ae:
-                    print(f"[AUTO-RESUME] clone fail: {_ae}", flush=True)
+                    print(f"[RESUME-WAIT] clone suchna fail: {_ae}",
+                          flush=True)
     except Exception as e:
-        print(f"[AUTO-RESUME] clone scan fail: {e}", flush=True)
-
+        print(f"[RESUME-WAIT] clone scan fail: {e}", flush=True)
 
 def _parse_channel_input(text):
     """v98: /batch ke liye channel input parse karo.
@@ -13757,6 +13760,29 @@ async def settings_callbacks(client, query):
         except Exception:
             pass
         await _handle_resume(client, uid, query.message)
+        return
+    if data == "resume_clone":  # v197: clone bhi sirf Resume par
+        try:
+            await query.answer("▶️ Resuming folder copy...")
+        except Exception:
+            pass
+        _cdata197 = _load_json(CLONE_RESUME_FILE, {})
+        _ce197 = _cdata197.get(str(uid)) if isinstance(_cdata197, dict) else None
+        if (isinstance(_ce197, dict) and _ce197.get("running")
+                and uid not in CLONE_ACTIVE and _is_allowed(uid)):
+            asyncio.create_task(run_clone(
+                client, uid, _ce197.get("src_chat"), query.message,
+                only_topic=_ce197.get("only_topic"),
+                range_start=_ce197.get("range_start"),
+                range_end=_ce197.get("range_end"),
+                dest_override=_ce197.get("dest_override"),
+                dest_channel=_ce197.get("dest_channel")))
+        else:
+            try:
+                await client.send_message(
+                    uid, "ℹ️ **Koi ruki hui folder copy nahi mili.**")
+            except Exception:
+                pass
         return
     if data.startswith("ctrl_"):  # v173: card ke control button
         if not _is_allowed(uid):
