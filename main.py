@@ -624,7 +624,12 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # 60s timeout, atke to dusre session se retry, aur upload
 # progress har ~20s log me dikhega. v189 PAUSED + v188 log fix
 # bhi isme shamil hain.
-VERSION = "v190"  # v190: upload timeout + session retry + progress log
+# v191 DOWNLOAD SPEED: upload 8+ MB/s ja raha tha par download
+# 2 MB/s par atka tha — Koyeb cap nahi, code me download parts
+# cap 3 tha. Ab default 6 parts, pool bhi 6 session. Stall/
+# FloodWait badhe to Koyeb env MULTI_PARTS=3 karke wapas safe
+# mode. v190 upload fix bhi isme hai.
+VERSION = "v191"  # v191: download parts 6 + v190 upload fix
 _BOT_START_TIME = time.time()  # v177: /stats uptime ke liye
 ORDER_RETRY_ATTEMPTS = 3  # v174: fail file wahi ruk kar kul itni baar try hogi
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
@@ -3286,7 +3291,7 @@ async def download_file_classic(user_client, info, prog_msg, stats=None, uid=Non
 # 3 parts = v47 wala safe level (6 se flood badhta hai), delivery order sequential hi rahega.
 # v141: floor hata diya, default 2. Reset/Flood zyada aaye to Koyeb
 # env MULTI_PARTS=1 karke sabse safe mode chal sakta hai.
-MULTI_PARTS = max(2, min(3, _env_int("MULTI_PARTS", 3)))  # v172  # v166: cap 3, .env me 5 ho tab bhi 3
+MULTI_PARTS = max(2, min(6, _env_int("MULTI_PARTS", 6)))  # v191: cap 3->6, env se 2..6
 # v52: 10MB -> 1MB. 2026-10-28 logs me 5-9MB ke BIJZLI PDF (DC4) classic
 # path par ja rahe the, aur classic download_media HAR file par DC4 ko
 # naya auth-export karta hai -> ExportAuthorization FloodWait (121s...).
@@ -3653,7 +3658,7 @@ async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, d
 
     dc_id = fid.dc_id
     # v155: 4 connections ka pool — parts inpar bante hain
-    pool = await _get_media_pool(user_client, dc_id, n=3)  # v166
+    pool = await _get_media_pool(user_client, dc_id, n=MULTI_PARTS)  # v191: har part ko apna session
     session = pool[0]
     tmpdir = tempfile.mkdtemp(prefix=f"vln_{msg_id}_")
     info["tmpdir"] = tmpdir
