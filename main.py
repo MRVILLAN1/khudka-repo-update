@@ -644,7 +644,7 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # v193: per-user settings (caption/thumbnail) + verification +
 # 8 parts option + worker bot + parallel files option.
 # v194: streaming transfer (default ON) + chat watch + UPI QR payment.
-VERSION = "v195"  # v195: cap download concurrency to reduce repeated stalls
+VERSION = "v196"  # v196: streaming speed card par dikhegi (v195 parts cap 3 same)
 _BOT_START_TIME = time.time()  # v177: /stats uptime ke liye
 ORDER_RETRY_ATTEMPTS = 3  # v174: fail file wahi ruk kar kul itni baar try hogi
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
@@ -2890,9 +2890,10 @@ def _progress_card_text(op, icon, folder, fname, done_b, total_b,
     ]
     if folder:
         lines.append(f"┣⪼ 📂 : {_card_name(folder)}")
+    lines.append(f"┣⪼ 🎬 : {_card_name(fname)}")
+    if size_text:
+        lines.append(f"┣⪼ 🗂️ : {size_text}")
     lines += [
-        f"┣⪼ 🎬 : {_card_name(fname)}",
-        f"┣⪼ 🗂️ : {size_text}",
         f"┣⪼ ⏳️ : {pct:.2f}%",
         f"┣⪼ 🚀 : {speed_b / 1048576:.2f} MB/s",
         f"┣⪼ ⏱️ : {eta_text}",
@@ -2972,8 +2973,9 @@ def _status_card_text(stats, title="PRO TURBO TRANSFER"):
         "PAUSED" if _paused189 else "WORKING",
         "⏸" if _paused189 else "⚡", _folder,
         _act_short if (_act and len(_act) <= 34) else (_act[:31] + "..." if _act else "—"),
-        done, total, 0, stats=stats, extra_lines=_extra,
-        size_text=f"{done} files | {total} files",
+        done, total, getattr(stats, "cur_speed", 0) or 0,
+        stats=stats, extra_lines=_extra,
+        size_text="",
         eta_text=("~" + eta_str) if eta_str != "—" else "—")
 
 
@@ -5057,11 +5059,19 @@ async def _stream_save_big(client, userbot, info, stats, uid,
         _el = max(_now - start, 0.1)
         if stats is not None:
             try:
+                # v196: card ki speed line stats.cur_speed se aati
+                # hai — streaming me wo set hi nahi ho raha tha,
+                # isliye 0.00 MB/s dikh raha tha.
+                stats.dl_speed = dl_done[0] / _el
+                stats.ul_speed = up_done[0] / _el
+                stats.cur_speed = stats.ul_speed
+                stats.cur_done = up_done[0]
+                stats.cur_total = file_size
+                # v196: speed sirf neeche wali card line me, upar
+                # sirf download/upload percent (user ki pasand)
                 stats.activity = (
                     f"⚡ Streaming ⬇{dl_done[0] * 100 // max(file_size, 1)}% "
-                    f"⬆{up_done[0] * 100 // max(file_size, 1)}% • "
-                    f"⬇{dl_done[0] / _el / 1048576:.1f} MB/s "
-                    f"⬆{up_done[0] / _el / 1048576:.1f} MB/s")
+                    f"⬆{up_done[0] * 100 // max(file_size, 1)}%")
                 stats.activity_time = _now
             except Exception:
                 pass
