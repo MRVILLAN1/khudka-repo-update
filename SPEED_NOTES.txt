@@ -108,3 +108,12 @@ NAYE ENV VARS (sab optional):
 
 BOT API UPLOAD BUG FIX: file object form me daalne se pehle close ho
 jaata tha (post fail hota tha) — ab pehle bytes padhe jaate hain.
+
+===============================================================
+v195 — DOWNLOAD STALL FIX
+===============================================================
+- MULTI_PARTS default 3 hai aur hard cap 3 hai; env me 6/8 set hone
+  par bhi effective concurrency 3 rahegi.
+- Unstable Telegram/Koyeb route par MULTI_PARTS=2 try kar sakte ho.
+- 30s GetFile timeout ka matlab Telegram download request hang hui;
+  Koyeb health-check HEAD / 200 isse related nahi hai.

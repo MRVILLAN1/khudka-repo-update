@@ -627,9 +627,9 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # bhi isme shamil hain.
 # v191 DOWNLOAD SPEED: upload 8+ MB/s ja raha tha par download
 # 2 MB/s par atka tha — Koyeb cap nahi, code me download parts
-# cap 3 tha. Ab default 6 parts, pool bhi 6 session. Stall/
-# FloodWait badhe to Koyeb env MULTI_PARTS=3 karke wapas safe
-# mode. v190 upload fix bhi isme hai.
+# v191 increased the default to 6 parts and 6 sessions. Repeated
+# 30-second GetFile stalls on Koyeb showed that was too aggressive;
+# v195 caps it at 3 to keep the transfer stable.
 # v192 TEEN CHANGE (user approved, ek-ek env se band ho sakte hain):
 # (1) CACHE: ek baar gayi file ka bot file_id cache_index.json me —
 #     wahi source file dobara maangi jaye to download skip, cache
@@ -644,7 +644,7 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # v193: per-user settings (caption/thumbnail) + verification +
 # 8 parts option + worker bot + parallel files option.
 # v194: streaming transfer (default ON) + chat watch + UPI QR payment.
-VERSION = "v194"  # v194: streaming + chat watch + UPI payment
+VERSION = "v195"  # v195: cap download concurrency to reduce repeated stalls
 _BOT_START_TIME = time.time()  # v177: /stats uptime ke liye
 ORDER_RETRY_ATTEMPTS = 3  # v174: fail file wahi ruk kar kul itni baar try hogi
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
@@ -3705,9 +3705,10 @@ async def download_file_classic(user_client, info, prog_msg, stats=None, uid=Non
 # v93: floor 3 — Koyeb env MULTI_PARTS=1 live tha, isliye multi band tha aur
 # har file classic download par naya ExportAuthorization mangti thi (FloodWait).
 # 3 parts = v47 wala safe level (6 se flood badhta hai), delivery order sequential hi rahega.
-# v141: floor hata diya, default 2. Reset/Flood zyada aaye to Koyeb
-# env MULTI_PARTS=1 karke sabse safe mode chal sakta hai.
-MULTI_PARTS = max(2, min(8, _env_int("MULTI_PARTS", 6)))  # v193: cap 8, default 6, env 2..8
+# Keep a conservative ceiling: higher concurrency caused repeated
+# GetFile timeouts on the deployed host. MULTI_PARTS=2 remains available
+# for unstable routes; any larger env value is capped at 3.
+MULTI_PARTS = max(2, min(3, _env_int("MULTI_PARTS", 3)))  # v195: cap/default 3, env 2..3
 # v52: 10MB -> 1MB. 2026-10-28 logs me 5-9MB ke BIJZLI PDF (DC4) classic
 # path par ja rahe the, aur classic download_media HAR file par DC4 ko
 # naya auth-export karta hai -> ExportAuthorization FloodWait (121s...).
@@ -15672,8 +15673,8 @@ async def main():
         "ON — batch/clone ke baad destination par file pakki check hogi, "
         "band karna ho to VERIFY_COPIES=0"
         if VERIFY_COPIES else "OFF — VERIFY_COPIES=0"), flush=True)
-    print(f"👉 V193 PARTS: {MULTI_PARTS} parts/file set hai "
-          "(env MULTI_PARTS se 2..8, default 6)", flush=True)
+    print(f"👉 V195 PARTS: {MULTI_PARTS} parts/file effective hain "
+          "(MULTI_PARTS env 2..3; default 3, higher values capped)", flush=True)
     print("👉 V193 WORKER BOT: " + (
         "env me token diya hai — start upar wali line me dikhega; "
         "worker ko destination/log group me admin banana padega"
