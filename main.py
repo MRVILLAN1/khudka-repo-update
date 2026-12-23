@@ -644,7 +644,7 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # v193: per-user settings (caption/thumbnail) + verification +
 # 8 parts option + worker bot + parallel files option.
 # v194: streaming transfer (default ON) + chat watch + UPI QR payment.
-VERSION = "v197"  # v196: streaming speed card par dikhegi (v195 parts cap 3 same)
+VERSION = "v198"  # v196: streaming speed card par dikhegi (v195 parts cap 3 same)
 _BOT_START_TIME = time.time()  # v177: /stats uptime ke liye
 ORDER_RETRY_ATTEMPTS = 3  # v174: fail file wahi ruk kar kul itni baar try hogi
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
@@ -2564,7 +2564,10 @@ async def safe_edit(msg, text, reply_markup=None):
         else:
             await msg.edit_text(text, parse_mode=enums.ParseMode.MARKDOWN)
         return True
-    except Exception:
+    except Exception as _e198:
+        if "MESSAGE_NOT_MODIFIED" not in str(_e198).upper():
+            print(f"[CARD-EDIT] fail: {type(_e198).__name__}: "
+                  f"{str(_e198)[:120]}", flush=True)
         # v193 fix: ek bot dusre bot ka message edit nahi kar sakta,
         # isliye worker apna alag status message bhejta hai aur
         # aage ke update usi ko edit karta hai (chat-wise ek hi).
@@ -2650,6 +2653,10 @@ def _daily_stats():
 
 
 # --- BATCH STATS (poore batch ka live hisaab) ---
+class _SkipActivity198(Exception):
+    pass
+
+
 class BatchStats:
     def __init__(self, total, uid=None):
         self.total = total
@@ -2731,7 +2738,7 @@ def _control_kb(uid, skip_folder=False):
     _pr = ("▶️ Resume", "ctrl_unpause") if uid in PAUSED_USERS else ("⏸️ Pause", "ctrl_pause")
     _rows = [[InlineKeyboardButton(_pr[0], callback_data=_pr[1]),
               InlineKeyboardButton("🛑 Cancel", callback_data="ctrl_cancel")],
-             [InlineKeyboardButton("📊 Status", callback_data="ctrl_status"),
+             [InlineKeyboardButton("🔄 Refresh", callback_data="ctrl_refresh"),
               InlineKeyboardButton("🔁 Failed Retry", callback_data="ctrl_failed_retry")]]
     if skip_folder:
         _rows.append([InlineKeyboardButton("⏭️ Skip current folder",
@@ -3141,6 +3148,19 @@ async def progress_bar(
     op = "UPLOADING" if "Upload" in (action_title or "") else "DOWNLOADING"
     if stats is not None:  # v153: status card par live kaam dikhe
         try:
+            if "Streaming" in (action_title or ""):
+                # v198: streaming ki apni activity line mat mitao,
+                # sirf live bytes/speed taaza karo
+                stats.cur_op = "📤 Upload"
+                stats.cur_done = current
+                stats.cur_total = total
+                stats.cur_speed = speed
+                stats.ul_done = current
+                stats.ul_total = total
+                stats.ul_speed = speed
+                stats.ul_updated = now
+                stats.activity_time = now
+                raise _SkipActivity198
             stats.activity = (f"{'📤 Upload' if op == 'UPLOADING' else '📥 Download'} "
                               f"{percentage:.0f}% ({humanbytes(current)}/{humanbytes(total)}) "
                               f"• {humanbytes(speed)}/s "
@@ -11556,7 +11576,7 @@ def _welcome_kb(uid=None):
          InlineKeyboardButton("📜 See Terms", callback_data="home_terms")],
         [InlineKeyboardButton("💬 Contact Now", url=_owner_contact_url()),
          InlineKeyboardButton("❓ Help & Guide", callback_data="home_commands")],
-        [InlineKeyboardButton("📊 Status", callback_data="ctrl_status"),  # v173
+        [InlineKeyboardButton("🔄 Refresh", callback_data="ctrl_refresh"),  # v173
          InlineKeyboardButton("▶️ Resume", callback_data="resume_batch"),
          InlineKeyboardButton("🔁 Failed Retry", callback_data="ctrl_failed_retry")],
     ]
@@ -13827,17 +13847,24 @@ async def settings_callbacks(client, query):
                                    show_alert=not _hit173)
             except Exception:
                 pass
-        elif data == "ctrl_status":
+        elif data in ("ctrl_refresh", "ctrl_status"):  # v198
             _st173 = LIVE_STATS.get(uid)
             try:
-                await query.answer()
+                await query.answer("🔄 Refresh ho raha hai...")
             except Exception:
                 pass
             if _st173 is not None and (uid in ACTIVE_BATCHES or uid in CLONE_ACTIVE):
-                await client.send_message(
-                    uid, _status_card_text(_st173),
-                    parse_mode=enums.ParseMode.MARKDOWN,
-                    reply_markup=_control_kb(uid, skip_folder=uid in CLONE_ACTIVE))
+                # wahi card turant taaza karo, naya message nahi
+                _ok198 = await safe_edit(
+                    query.message, _status_card_text(_st173),
+                    reply_markup=_control_kb(
+                        uid, skip_folder=uid in CLONE_ACTIVE))
+                if not _ok198:
+                    await client.send_message(
+                        uid, _status_card_text(_st173),
+                        parse_mode=enums.ParseMode.MARKDOWN,
+                        reply_markup=_control_kb(
+                            uid, skip_folder=uid in CLONE_ACTIVE))
             else:
                 _entry173 = _batch_get_progress(uid)
                 if _entry173 and int(_entry173.get("last_done_id", 0)) < int(_entry173.get("end_id", 0)):
@@ -13847,7 +13874,7 @@ async def settings_callbacks(client, query):
                             InlineKeyboardButton("▶️ Resume Batch", callback_data="resume_batch")]]))
                 else:
                     await client.send_message(
-                        uid, "📊 Abhi koi kaam nahi chal raha.\n"
+                        uid, "ℹ️ Abhi koi kaam nahi chal raha.\n"
                              "Copy shuru karne ke liye /start dabao.")
         elif data == "ctrl_failed_retry":
             try:
