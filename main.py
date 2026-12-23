@@ -644,7 +644,7 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # v193: per-user settings (caption/thumbnail) + verification +
 # 8 parts option + worker bot + parallel files option.
 # v194: streaming transfer (default ON) + chat watch + UPI QR payment.
-VERSION = "v200"  # v196: streaming speed card par dikhegi (v195 parts cap 3 same)
+VERSION = "v202"  # stable: audit fix, card edit band, safe normal  # v196: streaming speed card par dikhegi (v195 parts cap 3 same)
 _BOT_START_TIME = time.time()  # v177: /stats uptime ke liye
 ORDER_RETRY_ATTEMPTS = 3  # v174: fail file wahi ruk kar kul itni baar try hogi
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
@@ -1765,7 +1765,7 @@ async def _flood_sleep(seconds, cancel_event=None, cap=300, stats=None):
         # v200: 2 ghante se bada wait ho tabhi file chhodo,
         # warna wait karke wahi file dobara — skip nahi hogi
         print(f"[FLOOD] wait {seconds}s bahut bada — file fail gini jayegi", flush=True)
-        asyncio.create_task(_flood_notify199(seconds, "bahut bada wait"))
+        _safe_task(_flood_notify199(seconds, "bahut bada wait"), "flood-notify")
         if stats is not None:
             _set_activity(stats, f"⚠️ FloodWait {_flood_human199(seconds)}")
         return False
@@ -1776,7 +1776,7 @@ async def _flood_sleep(seconds, cancel_event=None, cap=300, stats=None):
     if RATE_LIMITER:
         _pad192 = random.randint(2, 10) if seconds <= 60 else random.randint(2, 5)
         print(f"[FLOOD] wait {seconds}s + extra padding {_pad192}s", flush=True)
-    asyncio.create_task(_flood_notify199(seconds))
+    _safe_task(_flood_notify199(seconds), "flood-notify")
     _left = seconds + 1 + _pad192
     while _left > 0:
         if cancel_event is not None and cancel_event.is_set():
@@ -3796,7 +3796,7 @@ async def download_file_classic(user_client, info, prog_msg, stats=None, uid=Non
 # Keep a conservative ceiling: higher concurrency caused repeated
 # GetFile timeouts on the deployed host. MULTI_PARTS=2 remains available
 # for unstable routes; any larger env value is capped at 3.
-MULTI_PARTS = max(2, min(3, _env_int("MULTI_PARTS", 2)))  # v200 safe normal: default 2 parts
+MULTI_PARTS = max(2, min(3, _env_int("MULTI_PARTS", 3)))  # v201: card edit band hai, parts 3 safe
 # v52: 10MB -> 1MB. 2026-10-28 logs me 5-9MB ke BIJZLI PDF (DC4) classic
 # path par ja rahe the, aur classic download_media HAR file par DC4 ko
 # naya auth-export karta hai -> ExportAuthorization FloodWait (121s...).
@@ -3880,7 +3880,7 @@ def _evict_media_sessions(user_client, dc_id=None):
 # code badalne ki zaroorat nahi. 1 = stock save_file (koi badlav nahi).
 # v141: default 3->2, connection par bojh kam. Zyada rukawat aaye to
 # env UPLOAD_WORKERS=1 (stock upload) kar dena.
-UPLOAD_WORKERS = max(1, min(6, _env_int("UPLOAD_WORKERS", 2)))  # v200 safe normal
+UPLOAD_WORKERS = max(1, min(6, _env_int("UPLOAD_WORKERS", 3)))  # v201
 # v177: Telethon fast_upload jaisa tez upload Pyrogram par hi —
 # har media session par ek saath itne parts hawa me (default 2,
 # kul max 8). FloodWait zyada aaye to env UPLOAD_PARTS_PER_SESSION=1
@@ -4377,6 +4377,17 @@ def _flood_seconds(err_text):
     return 60
 
 
+def _is_public_source202(info):
+    """v202: fast download sirf public group/channel par (user ka
+    order). Public = chat ka username hai. Private/protected par
+    normal stock download chalega, constant speed, flood kam."""
+    try:
+        _chat = getattr(info.get("target_msg"), "chat", None)
+        return bool(getattr(_chat, "username", None))
+    except Exception:
+        return False
+
+
 async def download_file(user_client, info, prog_msg, stats=None, uid=None, bot_client=None, dm_prog=None, cancel_event=None):  # v172: cancel_event
     """v41 wrapper: pehle multi-connection download try karo, fail par classic.
     v52: FloodWait par file ko turant fail mat karo — poora wait karke
@@ -4413,6 +4424,7 @@ async def download_file(user_client, info, prog_msg, stats=None, uid=None, bot_c
     async def _attempt():
         if (user_client and info.get("target_msg")
                 and info.get("file_id")
+                and _is_public_source202(info)
                 and (info.get("file_size", 0) or 0) >= MULTI_MIN_SIZE):
             try:
                 # v141: prefetch (agli file) aur current file ka
@@ -5710,7 +5722,8 @@ async def upload_one(client, userbot, uid, dest_chat, topic_id, status_msg, info
             # purana rasta. Streaming fail ho to bhi purana rasta
             # apne aap chalega — file fail nahi hogi.
             _stream_ok194 = (
-                STREAMING and userbot is not None
+                STREAMING and _is_public_source202(info)
+                and userbot is not None
                 and kind in ("video", "document", "audio")
                 and (info.get("file_size", 0) or 0) > 10 * 1024 * 1024
                 and info.get("file_id")
@@ -13943,7 +13956,7 @@ async def settings_callbacks(client, query):
                 await query.answer("🔁 Failed Retry shuru ho raha hai...")
             except Exception:
                 pass
-            asyncio.create_task(_run_failed_retry(client, uid))
+            _safe_task(_run_failed_retry(client, uid), "failed-retry")
         return
     if data == "setchannel_private":
         # v102: destination = apna private chat (settings chat_id clear).
@@ -15649,7 +15662,41 @@ async def _telegram_watchdog():
                     os._exit(1)
 
 
+def _safe_task(coro, name="task"):
+    """v202 stable: fire-and-forget task crash ho to saaf log,
+    bot/batch par asar nahi, orphan exception warning nahi."""
+    async def _guarded():
+        try:
+            await coro
+        except asyncio.CancelledError:
+            raise
+        except Exception as _e:
+            print(f"[TASK] {name} fail: {type(_e).__name__}: "
+                  f"{str(_e)[:150]}", flush=True)
+    return asyncio.create_task(_guarded())
+
+
+def _cleanup_tmp202():
+    """v202: purane vln_ temp folder startup par saaf — disk na bhare."""
+    try:
+        import glob as _glob202
+        for _d in _glob202.glob(os.path.join(
+                tempfile.gettempdir(), "vln_*")):
+            shutil.rmtree(_d, ignore_errors=True)
+    except Exception:
+        pass
+
+
 async def main():
+    _cleanup_tmp202()
+    try:
+        asyncio.get_running_loop().set_exception_handler(
+            lambda _loop, _ctx: print(
+                f"[LOOP] background error: "
+                f"{str(_ctx.get('exception') or _ctx.get('message'))[:150]}",
+                flush=True))
+    except Exception:
+        pass
     # v139: env check pehle — khaali API_ID/API_HASH/BOT_TOKEN par
     # cryptic crash-loop ki jagah saaf message milega ki kya missing hai.
     _missing = [name for name, val in
@@ -15697,7 +15744,7 @@ async def main():
                   "— bot purane tareeke se chalega", flush=True)
     _install_fast_upload(app)
     _install_fast_upload(user)
-    asyncio.create_task(_telegram_watchdog())
+    _safe_task(_telegram_watchdog(), "watchdog")
 
     me = await app.get_me()
     # v86: transfer fast path ke liye bot ka username cache karo — userbot
@@ -15892,9 +15939,9 @@ async def main():
     # v54: har deploy par sab users ko update message (background me,
     # taaki bot ke start hone me der na lage; chal raha batch nahi rukta)
     print("👉 V175: ROYAL GOLD PREMIUM CARD (gold downloading bar, hara uploading bar) + V174 NUMBERWISE ORDER + V173 BUTTONS/LIVE CARD/PUBLIC FAST/AUTO-RESUME", flush=True)  # v175
-    asyncio.create_task(_auto_resume_pending(app))  # v173
-    asyncio.create_task(_watch_loop(app))  # v194
-    asyncio.create_task(_broadcast_update())
+    _safe_task(_auto_resume_pending(app), "resume-notice")  # v173
+    _safe_task(_watch_loop(app), "watch-loop")  # v194
+    _safe_task(_broadcast_update(), "broadcast-update")
 
     await idle()
     if _WORKER193[0] is not None:  # v193
