@@ -644,7 +644,7 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # v193: per-user settings (caption/thumbnail) + verification +
 # 8 parts option + worker bot + parallel files option.
 # v194: streaming transfer (default ON) + chat watch + UPI QR payment.
-VERSION = "v199"  # v196: streaming speed card par dikhegi (v195 parts cap 3 same)
+VERSION = "v200"  # v196: streaming speed card par dikhegi (v195 parts cap 3 same)
 _BOT_START_TIME = time.time()  # v177: /stats uptime ke liye
 ORDER_RETRY_ATTEMPTS = 3  # v174: fail file wahi ruk kar kul itni baar try hogi
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
@@ -719,7 +719,7 @@ _TASK_SEM = asyncio.Semaphore(PARALLEL_TASKS)  # v172: ek saath batch/clone limi
 # edit se Telegram edit-FloodWait lagta tha aur card atak jata tha.
 # Animation thoda slow chalega, par card zinda rahega. Env se badal
 # sakte ho: PROGRESS_EVERY=1 purana behaviour dega.)
-PROGRESS_EVERY = _env_float("PROGRESS_EVERY", 1)  # v172  # v165: atak-atak band
+PROGRESS_EVERY = _env_float("PROGRESS_EVERY", 10)  # v200 safe normal: card edit 10s me  # v172  # v165: atak-atak band
 # v115: animation tick — har ASLI progress edit par +1. Frame isi se
 # chalta hai (time se nahi), isliye typewriter/blink hamesha aage badhta
 # hai, kabhi skip ya ulta nahi.
@@ -786,7 +786,7 @@ def _env_on192(name):
 CACHE_ENABLED = _env_on192("CACHE_ENABLED")
 RATE_LIMITER = _env_on192("RATE_LIMITER")
 JOB_STATES = _env_on192("JOB_STATES")
-RATE_GAP_MS = max(0, min(1000, _env_int("RATE_GAP_MS", 75)))
+RATE_GAP_MS = max(0, min(1000, _env_int("RATE_GAP_MS", 500)))  # v200 safe normal gap
 CACHE_FILE = os.path.join(DATA_DIR, "cache_index.json")
 JOB_FILE = os.path.join(DATA_DIR, "job_states.json")
 # Cache chat: LOG_GROUP pehle (log copy wahi jaati hai, alag copy
@@ -1761,11 +1761,13 @@ async def _flood_sleep(seconds, cancel_event=None, cap=300, stats=None):
         seconds = int(seconds)
     except Exception:
         seconds = 60
-    if seconds > cap:
-        print(f"[FLOOD] wait {seconds}s cap {cap}s se bada — wait nahi karenge", flush=True)
-        asyncio.create_task(_flood_notify199(seconds, "bada wait, file skip hogi"))
+    if seconds > 7200:
+        # v200: 2 ghante se bada wait ho tabhi file chhodo,
+        # warna wait karke wahi file dobara — skip nahi hogi
+        print(f"[FLOOD] wait {seconds}s bahut bada — file fail gini jayegi", flush=True)
+        asyncio.create_task(_flood_notify199(seconds, "bahut bada wait"))
         if stats is not None:
-            _set_activity(stats, f"⚠️ FloodWait {_flood_human199(seconds)} — file skip")
+            _set_activity(stats, f"⚠️ FloodWait {_flood_human199(seconds)}")
         return False
     # v192: wait ke upar random extra padding — exact wait khatam
     # hote hi takrane se dobara FloodWait lagta tha. Bade wait par
@@ -2628,6 +2630,10 @@ async def safe_edit(msg, text, reply_markup=None):
         return True
     except Exception as _e198:
         # v199: fail log 60s me ek baar hi, FloodWait me log na bhare
+        _fw200 = _flood_seconds(str(_e198))
+        if _fw200:
+            asyncio.create_task(_flood_notify199(
+                _fw200, "card edit par rok, kaam peeche chal raha hai"))
         if "MESSAGE_NOT_MODIFIED" not in str(_e198).upper() \
                 and time.time() - _CARD_EDIT_LOG198[0] > 60:
             _CARD_EDIT_LOG198[0] = time.time()
@@ -3265,14 +3271,9 @@ async def progress_bar(
         stats=stats, extra_lines=_extra185)
     # v118 SPEED: beech wale edits background me — upload inka wait na kare.
     # Aakhri edit (100%) await karo, taaki wo "✅ Sent" se pehle pakka lage.
-    if current == total:
-        await safe_edit(message, _text)
-        if dest_msg is not None:
-            await safe_edit(dest_msg, _text)
-    else:
-        asyncio.create_task(_edit_async(message, _text))
-        if dest_msg is not None:
-            asyncio.create_task(_edit_async(dest_msg, _text))
+    # v200: card live edit BAND — beech me edit nahi, flood nahi.
+    # Details Refresh button dabane par aur khatam ki report me milengi.
+    pass
 
 
 def parse_tg_link(link: str):
@@ -3795,7 +3796,7 @@ async def download_file_classic(user_client, info, prog_msg, stats=None, uid=Non
 # Keep a conservative ceiling: higher concurrency caused repeated
 # GetFile timeouts on the deployed host. MULTI_PARTS=2 remains available
 # for unstable routes; any larger env value is capped at 3.
-MULTI_PARTS = max(2, min(3, _env_int("MULTI_PARTS", 3)))  # v195: cap/default 3, env 2..3
+MULTI_PARTS = max(2, min(3, _env_int("MULTI_PARTS", 2)))  # v200 safe normal: default 2 parts
 # v52: 10MB -> 1MB. 2026-10-28 logs me 5-9MB ke BIJZLI PDF (DC4) classic
 # path par ja rahe the, aur classic download_media HAR file par DC4 ko
 # naya auth-export karta hai -> ExportAuthorization FloodWait (121s...).
@@ -3879,7 +3880,7 @@ def _evict_media_sessions(user_client, dc_id=None):
 # code badalne ki zaroorat nahi. 1 = stock save_file (koi badlav nahi).
 # v141: default 3->2, connection par bojh kam. Zyada rukawat aaye to
 # env UPLOAD_WORKERS=1 (stock upload) kar dena.
-UPLOAD_WORKERS = max(1, min(6, _env_int("UPLOAD_WORKERS", 4)))  # v177: cap 4->6 (default 4 hi)
+UPLOAD_WORKERS = max(1, min(6, _env_int("UPLOAD_WORKERS", 2)))  # v200 safe normal
 # v177: Telethon fast_upload jaisa tez upload Pyrogram par hi —
 # har media session par ek saath itne parts hawa me (default 2,
 # kul max 8). FloodWait zyada aaye to env UPLOAD_PARTS_PER_SESSION=1
@@ -7074,15 +7075,13 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
                     _drop_holder(holders, _h)
         # v40 SPEED: metadata CHUNK me fetch hota hai — 1 call me FETCH_CHUNK
         # (default 100) messages, pehle har message par alag call thi.
-        async def _heartbeat():  # v160: card hamesha zinda, atka na lage
+        async def _heartbeat():  # v200: card live update BAND (user ka order)
+            # Pehle jaisa task bar: shuru me details, khatam par report.
+            # Beech me edit nahi = edit FloodWait bilkul nahi.
             while not cancel_event.is_set():
-                await asyncio.sleep(2)  # v173: live speed/baki har 2s
-                try:
-                    if time.time() - stats.activity_time > 20:
-                        _set_activity(stats, "⏳ Kaam chal raha hai...")
-                    await _update_batch_status(status_msg, stats, force=True)
-                except Exception:
-                    pass
+                await asyncio.sleep(60)
+                if time.time() - stats.activity_time > 20:
+                    _set_activity(stats, "⏳ Kaam chal raha hai...")
         _hb_task = asyncio.create_task(_heartbeat())
         i = 0
         while i < len(ids) and not cancel_event.is_set():
@@ -10420,19 +10419,12 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
         # v109: dest topic card ke counts ke liye BatchStats.
         _cstats = BatchStats(_total_ids, uid=uid)  # v173
         _clone_folder = {"name": ""}
-        async def _clone_heartbeat():  # v163: folder copy live dikhe
+        async def _clone_heartbeat():  # v200: card live update BAND
             while not cancel_event.is_set():
-                await asyncio.sleep(2)  # v173: live speed/baki
-                try:
-                    # v173: counts sync karke wahi stylish live card
-                    _cstats.done = copied + failed + skipped
-                    _cstats.ok, _cstats.fail, _cstats.skipped = copied, failed, skipped
-                    _cstats.folder = _clone_folder["name"]
-                    await _update_batch_status(
-                        status_msg, _cstats, force=True,
-                        title="FOLDER COPY", skip_folder=True)
-                except Exception:
-                    pass
+                await asyncio.sleep(60)
+                _cstats.done = copied + failed + skipped
+                _cstats.ok, _cstats.fail, _cstats.skipped = copied, failed, skipped
+                _cstats.folder = _clone_folder["name"]
         _clone_hb = asyncio.create_task(_clone_heartbeat())
         _dprog = None  # v109: dest topic ka per-file progress card
         _dmprog = None  # v137: DM progress card band hai — hamesha None (sirf dest card chalega)
@@ -15524,7 +15516,7 @@ async def message_dispatcher(client, message):
 # ya chal rahe batch me der nahi karta.
 # v143: default OFF — har redeploy par sab users ko message spam tha.
 # Chahiye to Koyeb env UPDATE_BROADCAST=1 set karo.
-UPDATE_BROADCAST = os.environ.get("UPDATE_BROADCAST", "1").strip() == "1"  # v153 default ON
+UPDATE_BROADCAST = os.environ.get("UPDATE_BROADCAST", "0").strip() == "1"  # v200 normal: default OFF, flood kam
 # v77: User ne bola deploy ke baad wala lamba broadcast BAND karo, sirf
 # chhota "NEW UPDATE ADDED" message bhejo. Isliye UPDATE_NOTES ab bheja
 # nahi jata — ye sirf code me record ke liye pada hai, broadcast me sirf
