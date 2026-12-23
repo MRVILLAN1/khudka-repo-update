@@ -644,7 +644,7 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # v193: per-user settings (caption/thumbnail) + verification +
 # 8 parts option + worker bot + parallel files option.
 # v194: streaming transfer (default ON) + chat watch + UPI QR payment.
-VERSION = "v202"  # stable: audit fix, card edit band, safe normal  # v196: streaming speed card par dikhegi (v195 parts cap 3 same)
+VERSION = "v203"  # media-session readiness + conservative retries/pacing
 _BOT_START_TIME = time.time()  # v177: /stats uptime ke liye
 ORDER_RETRY_ATTEMPTS = 3  # v174: fail file wahi ruk kar kul itni baar try hogi
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
@@ -3796,7 +3796,7 @@ async def download_file_classic(user_client, info, prog_msg, stats=None, uid=Non
 # Keep a conservative ceiling: higher concurrency caused repeated
 # GetFile timeouts on the deployed host. MULTI_PARTS=2 remains available
 # for unstable routes; any larger env value is capped at 3.
-MULTI_PARTS = max(2, min(3, _env_int("MULTI_PARTS", 3)))  # v201: card edit band hai, parts 3 safe
+MULTI_PARTS = max(1, min(2, _env_int("MULTI_PARTS", 2)))  # v203: stable DC sessions, max 2 parallel parts
 # v52: 10MB -> 1MB. 2026-10-28 logs me 5-9MB ke BIJZLI PDF (DC4) classic
 # path par ja rahe the, aur classic download_media HAR file par DC4 ko
 # naya auth-export karta hai -> ExportAuthorization FloodWait (121s...).
@@ -3880,14 +3880,14 @@ def _evict_media_sessions(user_client, dc_id=None):
 # code badalne ki zaroorat nahi. 1 = stock save_file (koi badlav nahi).
 # v141: default 3->2, connection par bojh kam. Zyada rukawat aaye to
 # env UPLOAD_WORKERS=1 (stock upload) kar dena.
-UPLOAD_WORKERS = max(1, min(6, _env_int("UPLOAD_WORKERS", 3)))  # v201
+UPLOAD_WORKERS = max(1, min(2, _env_int("UPLOAD_WORKERS", 2)))  # v203: reduce FloodWait pressure
 # v177: Telethon fast_upload jaisa tez upload Pyrogram par hi —
 # har media session par ek saath itne parts hawa me (default 2,
 # kul max 8). FloodWait zyada aaye to env UPLOAD_PARTS_PER_SESSION=1
 # kar do, purana behaviour wapas. Telethon nahi joda: session string
 # Pyrogram format ki hai, Telethon me seedha nahi chalti aur dusra
 # client same account par AUTH_KEY_DUPLICATED ka risk lata.
-UPLOAD_PARTS_PER_SESSION = max(1, min(3, _env_int("UPLOAD_PARTS_PER_SESSION", 2)))  # v177
+UPLOAD_PARTS_PER_SESSION = max(1, min(2, _env_int("UPLOAD_PARTS_PER_SESSION", 1)))  # v203: one in-flight part/session
 _UPLOAD_PART_SIZE = 512 * 1024  # SaveBigFilePart ki part size (Kurigram jaisi)
 
 
@@ -4077,65 +4077,109 @@ def _install_fast_upload(client):
     client._fast_upload_installed = True
 
 
+async def _media_session_ready(sess, timeout=45):
+    """Kurigram get_session kabhi STARTING session jaldi return karta hai.
+    GetFile ko aise session par invoke karne se 15s baad 'not started' aata hai.
+    Session ko ready hone ka waqt do; timeout par caller session replace kare."""
+    deadline = time.monotonic() + timeout
+    last_state = None
+    while time.monotonic() < deadline:
+        state = getattr(sess, "state", None)
+        state_name = str(getattr(state, "name", state)).upper()
+        last_state = state_name
+        if state_name.endswith("STARTED") and not state_name.endswith("STARTING"):
+            return True
+        if bool(getattr(sess, "is_started", False)):
+            return True
+        if state_name.endswith(("STOPPED", "CLOSED")):
+            return False
+        await asyncio.sleep(0.25)
+    print(f"[POOL] media session ready timeout; state={last_state}", flush=True)
+    return False
+
+
 async def _get_media_session(user_client, dc_id):
-    """Is client+DC ka (cached) media session lao — pehli baar banega."""
-    # FIX 2026-12-02 (Kurigram): pehle Session/Auth haath se bante the,
-    # par Kurigram me unke constructor badal gaye hain (ab server_address
-    # aur port bhi chahiye) — isliye multi download har file par crash
-    # ho raha tha ("Session/Auth.__init__() missing arguments") aur har
-    # file classic fallback par gir rahi thi. Kurigram ke
-    # Client.get_session() wahi kaam andar se sahi tareeke se kar deta
-    # hai (auth key + export/import + session start). temporary=True
-    # isliye, taaki Kurigram apni cache me na rakhe — cache sirf hamari
-    # _MEDIA_SESSION_CACHE rahegi, warna evict kiya hua (stopped)
-    # session Kurigram ki cache se wapas aa jayega.
+    """Is client+DC ka ready cached media session lao."""
     key = (id(user_client), dc_id)
     cached = _MEDIA_SESSION_CACHE.get(key)
-    if cached is not None:
+    if cached is not None and await _media_session_ready(cached, timeout=2):
         return cached
-    # v141: lock ke bina reset ke time kai part ek saath naya session
-    # bana lete the — wahi connection toofaan ki ek wajah thi.
     async with _MEDIA_SESSION_LOCK:
         cached = _MEDIA_SESSION_CACHE.get(key)
-        if cached is not None:
+        if cached is not None and await _media_session_ready(cached, timeout=2):
             return cached
-        session = await user_client.get_session(dc_id, is_media=True, temporary=True)
-        _MEDIA_SESSION_CACHE[key] = session
-        return session
+        if cached is not None:
+            _MEDIA_SESSION_CACHE.pop(key, None)
+            await _stop_session_quietly(cached)
+        last_error = None
+        for attempt in range(3):
+            try:
+                session = await user_client.get_session(
+                    dc_id, is_media=True, temporary=True)
+                if await _media_session_ready(session, timeout=45):
+                    _MEDIA_SESSION_CACHE[key] = session
+                    return session
+                await _stop_session_quietly(session)
+                last_error = RuntimeError(
+                    f"DC{dc_id} media session STARTED nahi hua")
+            except FloodWait as e:
+                last_error = e
+                print(f"[POOL] auth FloodWait {e.value}s; exact wait ke baad retry",
+                      flush=True)
+                await _flood_sleep(e.value, cap=86400)
+            except Exception as e:
+                last_error = e
+                print(f"[POOL] media session retry {attempt+1}/3: {e}",
+                      flush=True)
+            await asyncio.sleep(min(2 ** attempt, 8))
+        raise RuntimeError(f"DC{dc_id} media session ready nahi hua: {last_error}")
 
 
 _MEDIA_POOL_CACHE = {}
 
 
-async def _get_media_pool(user_client, dc_id, n=4):
-    """v155: ek DC ke liye n alag media sessions (connections).
-    Ek connection par Telegram speed ~2 MB/s par ruk jati hai — saare
-    parts ek hi session par the, isliye 10 parts ke baad bhi speed
-    wahi thi. Ab parts 4 connections par bante hain."""
+async def _get_media_pool(user_client, dc_id, n=2):
+    """Sirf fully STARTED media sessions return karo; stale/STARTING pool
+    cache se nikaal kar fresh connection banao."""
     key = (id(user_client), dc_id)
-    pool = _MEDIA_POOL_CACHE.get(key)
+    pool = _MEDIA_POOL_CACHE.get(key) or []
     if pool and len(pool) >= n:
-        return pool
+        checks = await asyncio.gather(
+            *(_media_session_ready(x, timeout=2) for x in pool[:n]),
+            return_exceptions=True)
+        if all(x is True for x in checks):
+            return pool[:n]
+
     async with _MEDIA_SESSION_LOCK:
         pool = _MEDIA_POOL_CACHE.get(key) or []
+        valid = []
+        for sess in pool:
+            if await _media_session_ready(sess, timeout=2):
+                valid.append(sess)
+            else:
+                await _stop_session_quietly(sess)
+        pool = valid
+        _MEDIA_POOL_CACHE[key] = pool
         while len(pool) < n:
             try:
-                pool.append(await user_client.get_session(
-                    dc_id, is_media=True, temporary=True))
+                sess = await user_client.get_session(
+                    dc_id, is_media=True, temporary=True)
+                if not await _media_session_ready(sess, timeout=45):
+                    await _stop_session_quietly(sess)
+                    raise RuntimeError(f"DC{dc_id} media session STARTING se aage nahi badha")
+                pool.append(sess)
             except FloodWait as e:
-                print(f"[POOL] session banane par FloodWait {e.value}s", flush=True)
-                # v172: cap se bada wait ho to pool wahi rok do — lock
-                # pakad kar ghanton wait karne se baaki download rukte the.
-                if not await _flood_sleep(e.value):
-                    break
-            except Exception as e:
-                print(f"[POOL] session fail: {e} — jitne bane utne chalenge",
+                print(f"[POOL] session FloodWait {e.value}s — wait karke retry",
                       flush=True)
+                await _flood_sleep(e.value, cap=86400)
+            except Exception as e:
+                print(f"[POOL] session create/ready fail: {e}", flush=True)
                 break
-        if not pool:  # ek bhi na bana to purana single session
-            pool = [await _get_media_session(user_client, dc_id)]
+        if not pool:
+            # No unready session is ever returned to GetFile.
+            raise RuntimeError(f"DC{dc_id} ke liye ready media session nahi mila")
         _MEDIA_POOL_CACHE[key] = pool
-        return pool
+        return pool[:n]
 
 
 async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, dm_prog=None):
@@ -4191,7 +4235,7 @@ async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, d
 
             async def _fetch_part(p):
                     offset = p * MULTI_CHUNK
-                    for attempt in range(4):  # v166
+                    for attempt in range(6):  # v203
                         # v187: har retry dusre pool session se — timeout
                         # wala session jam ho sakta hai, usi par retry
                         # matlab queue me ek aur request jodna.
@@ -4207,37 +4251,37 @@ async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, d
                                         limit=MULTI_CHUNK),
                                     retries=2,
                                     sleep_threshold=25),  # v166
-                                timeout=12)  # v199: atka part jaldi badlo, speed maintain
+                                timeout=35)  # v203: Koyeb/DC latency par false timeout kam
                             break
                         except FloodWait as e:
-                            if attempt == 3:  # v166
+                            if attempt == 5:  # v203
                                 raise
                             if stats is not None:  # v158
                                 stats.activity = (f"⏸️ Telegram wait "
                                                   f"{e.value}s, phir download "
                                                   f"chalega")
                                 stats.activity_time = time.time()
-                            if not await _flood_sleep(e.value):  # v172: cap
+                            if not await _flood_sleep(e.value, cap=86400):  # v203: honor full Telegram wait
                                 raise
                         except (asyncio.TimeoutError, TimeoutError):
-                            if attempt == 3:  # v166
+                            if attempt == 5:  # v203
                                 raise
-                            print(f"[STALL] part {p} msg {msg_id}: 12s "
+                            print(f"[STALL] part {p} msg {msg_id}: 35s "
                                   f"timeout, dusre session se retry "
                                   f"{attempt + 1}/4", flush=True)
                             if stats is not None:  # v158
                                 stats.activity = ("⚠️ Download ka ek hissa "
                                                   "atka, retry chal raha hai")
                                 stats.activity_time = time.time()
-                            await asyncio.sleep(2)  # v166: naya session nahi
+                            await asyncio.sleep(min(2 ** attempt, 15))  # v203 exponential backoff
                         except Exception as e:
                             # v94: ConnectionReset / BrokenPipe par turant
                             # fail mat karo — purani dead session hatao,
                             # 2s phir 5s ruk kar fresh session se retry.
-                            if not _is_net_reset_error(e) or attempt == 3:
+                            if not _is_net_reset_error(e) or attempt == 5:
                                 raise
                             _wave_parts[0] = 1  # v141: bache parts ek-ek karke
-                            _wait = 2 if attempt == 0 else 5
+                            _wait = min(2 ** (attempt + 1), 20)
                             print(f"[NET] part {p} msg {msg_id}: reset "
                                   f"({e}), {_wait}s ruk kar fresh session "
                                   f"se retry {attempt + 1}/2", flush=True)
@@ -15845,8 +15889,9 @@ async def main():
         "ON — batch/clone ke baad destination par file pakki check hogi, "
         "band karna ho to VERIFY_COPIES=0"
         if VERIFY_COPIES else "OFF — VERIFY_COPIES=0"), flush=True)
+    print(f"👉 V203 STABILITY: {MULTI_PARTS} download parts, {UPLOAD_WORKERS} upload sessions; DC session READY check + long retry enabled", flush=True)
     print(f"👉 V195 PARTS: {MULTI_PARTS} parts/file effective hain "
-          "(MULTI_PARTS env 2..3; default 3, higher values capped)", flush=True)
+          "(MULTI_PARTS env 1..2; default 2, higher values capped)", flush=True)
     print("👉 V193 WORKER BOT: " + (
         "env me token diya hai — start upar wali line me dikhega; "
         "worker ko destination/log group me admin banana padega"
