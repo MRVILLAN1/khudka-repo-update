@@ -644,7 +644,7 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # v193: per-user settings (caption/thumbnail) + verification +
 # 8 parts option + worker bot + parallel files option.
 # v194: streaming transfer (default ON) + chat watch + UPI QR payment.
-VERSION = "v198"  # v196: streaming speed card par dikhegi (v195 parts cap 3 same)
+VERSION = "v199"  # v196: streaming speed card par dikhegi (v195 parts cap 3 same)
 _BOT_START_TIME = time.time()  # v177: /stats uptime ke liye
 ORDER_RETRY_ATTEMPTS = 3  # v174: fail file wahi ruk kar kul itni baar try hogi
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
@@ -1696,6 +1696,61 @@ def _gap_ok(uid):
         _ADAPTIVE_GAPS[uid] = max(0.0, _gap_extra(uid) * 0.9 - 0.05)
 
 
+_FLOOD_NOTIFY199 = [0.0]
+
+
+def _flood_human199(seconds):
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds} second"
+    if seconds < 3600:
+        return f"{seconds // 60} minute {seconds % 60} second"
+    return f"{seconds // 3600} ghante {(seconds % 3600) // 60} minute"
+
+
+async def _flood_notify199(seconds, where=""):
+    """v199: bada FloodWait lage to owner ko bot par pata chale —
+    kitne time ka hai aur kab khatam hoga (IST). Bot par hi rok ho
+    to DM fail hoga, tab worker bot se jayega, warna log me rahega.
+    5 minute me ek baar hi suchna, spam nahi."""
+    try:
+        seconds = int(seconds)
+    except Exception:
+        return
+    if seconds < 60:
+        return
+    if time.time() - _FLOOD_NOTIFY199[0] < 300:
+        return
+    _FLOOD_NOTIFY199[0] = time.time()
+    from datetime import datetime as _dt199, timezone as _tz199, \
+        timedelta as _td199
+    _end199 = _dt199.fromtimestamp(
+        time.time() + seconds,
+        _tz199(_td199(hours=5, minutes=30))).strftime("%I:%M %p")
+    _txt199 = (f"⚠️ **FloodWait lag gaya hai**\n"
+               f"⏳ Rok: **{_flood_human199(seconds)}** ({seconds}s)\n"
+               f"🕐 Khatam hoga lagbhag: **{_end199} IST**\n"
+               + (f"📍 Kahan: {where}\n" if where else "")
+               + "Baar-baar Resume/start mat dabana, rok badh sakti hai.")
+    print(f"[FLOOD-NOTIFY] {seconds}s khatam ~{_end199} IST {where}",
+          flush=True)
+    if not OWNER_ID:
+        return
+    try:
+        await app.send_message(OWNER_ID, _txt199)
+        return
+    except Exception:
+        pass
+    _w199 = _WORKER193[0]
+    if _w199 is not None:
+        try:
+            await _w199.send_message(
+                OWNER_ID, _txt199 + "\n🤖 (worker bot se bheja, "
+                "main bot par rok hai)")
+        except Exception:
+            pass
+
+
 async def _flood_sleep(seconds, cancel_event=None, cap=300, stats=None):
     """v172: FloodWait wait cap ke saath. Cap se bada wait ho to False
     (caller file fail/skip gin kar aage badhega, batch ghanton nahi atkega).
@@ -1708,6 +1763,9 @@ async def _flood_sleep(seconds, cancel_event=None, cap=300, stats=None):
         seconds = 60
     if seconds > cap:
         print(f"[FLOOD] wait {seconds}s cap {cap}s se bada — wait nahi karenge", flush=True)
+        asyncio.create_task(_flood_notify199(seconds, "bada wait, file skip hogi"))
+        if stats is not None:
+            _set_activity(stats, f"⚠️ FloodWait {_flood_human199(seconds)} — file skip")
         return False
     # v192: wait ke upar random extra padding — exact wait khatam
     # hote hi takrane se dobara FloodWait lagta tha. Bade wait par
@@ -1716,12 +1774,13 @@ async def _flood_sleep(seconds, cancel_event=None, cap=300, stats=None):
     if RATE_LIMITER:
         _pad192 = random.randint(2, 10) if seconds <= 60 else random.randint(2, 5)
         print(f"[FLOOD] wait {seconds}s + extra padding {_pad192}s", flush=True)
+    asyncio.create_task(_flood_notify199(seconds))
     _left = seconds + 1 + _pad192
     while _left > 0:
         if cancel_event is not None and cancel_event.is_set():
             return False
         if stats is not None:  # v173: countdown card par
-            _set_activity(stats, f"⏳ FloodWait — {_left}s me dobara try")
+            _set_activity(stats, f"⏳ FloodWait {_flood_human199(_left)} bacha")
         _step = min(1.0, _left)
         await asyncio.sleep(_step)
         _left -= _step
@@ -2553,6 +2612,9 @@ def get_progress_bar(percentage):  # v186: heart ❤️ bar
     return _heart_bar(percentage)
 
 
+_CARD_EDIT_LOG198 = [0.0]
+
+
 async def safe_edit(msg, text, reply_markup=None):
     """Parallel tasks me edit conflict/FloodWait aaye to silently skip.
     Returns True agar edit lag gaya, warna False.
@@ -2565,7 +2627,10 @@ async def safe_edit(msg, text, reply_markup=None):
             await msg.edit_text(text, parse_mode=enums.ParseMode.MARKDOWN)
         return True
     except Exception as _e198:
-        if "MESSAGE_NOT_MODIFIED" not in str(_e198).upper():
+        # v199: fail log 60s me ek baar hi, FloodWait me log na bhare
+        if "MESSAGE_NOT_MODIFIED" not in str(_e198).upper() \
+                and time.time() - _CARD_EDIT_LOG198[0] > 60:
+            _CARD_EDIT_LOG198[0] = time.time()
             print(f"[CARD-EDIT] fail: {type(_e198).__name__}: "
                   f"{str(_e198)[:120]}", flush=True)
         # v193 fix: ek bot dusre bot ka message edit nahi kar sakta,
@@ -4141,7 +4206,7 @@ async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, d
                                         limit=MULTI_CHUNK),
                                     retries=2,
                                     sleep_threshold=25),  # v166
-                                timeout=30)  # v166
+                                timeout=12)  # v199: atka part jaldi badlo, speed maintain
                             break
                         except FloodWait as e:
                             if attempt == 3:  # v166
@@ -4156,7 +4221,7 @@ async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, d
                         except (asyncio.TimeoutError, TimeoutError):
                             if attempt == 3:  # v166
                                 raise
-                            print(f"[STALL] part {p} msg {msg_id}: 30s "
+                            print(f"[STALL] part {p} msg {msg_id}: 12s "
                                   f"timeout, dusre session se retry "
                                   f"{attempt + 1}/4", flush=True)
                             if stats is not None:  # v158
@@ -5082,8 +5147,13 @@ async def _stream_save_big(client, userbot, info, stats, uid,
                 # v196: card ki speed line stats.cur_speed se aati
                 # hai — streaming me wo set hi nahi ho raha tha,
                 # isliye 0.00 MB/s dikh raha tha.
-                stats.dl_speed = dl_done[0] / _el
-                stats.ul_speed = up_done[0] / _el
+                # v199: speed smooth (EMA) — card 10/5/1 uchhlega nahi
+                _dl_now = dl_done[0] / _el
+                _ul_now = up_done[0] / _el
+                stats.dl_speed = (0.7 * stats.dl_speed + 0.3 * _dl_now
+                                  if stats.dl_speed else _dl_now)
+                stats.ul_speed = (0.7 * stats.ul_speed + 0.3 * _ul_now
+                                  if stats.ul_speed else _ul_now)
                 stats.cur_speed = stats.ul_speed
                 stats.cur_done = up_done[0]
                 stats.cur_total = file_size
