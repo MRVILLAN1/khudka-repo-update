@@ -644,7 +644,7 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # v193: per-user settings (caption/thumbnail) + verification +
 # 8 parts option + worker bot + parallel files option.
 # v194: streaming transfer (default ON) + chat watch + UPI QR payment.
-VERSION = "v203"  # media-session readiness + conservative retries/pacing
+VERSION = "v204"  # fast download + anti-FloodWait + Koyeb Free RAM/CPU tuning
 _BOT_START_TIME = time.time()  # v177: /stats uptime ke liye
 ORDER_RETRY_ATTEMPTS = 3  # v174: fail file wahi ruk kar kul itni baar try hogi
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
@@ -786,7 +786,7 @@ def _env_on192(name):
 CACHE_ENABLED = _env_on192("CACHE_ENABLED")
 RATE_LIMITER = _env_on192("RATE_LIMITER")
 JOB_STATES = _env_on192("JOB_STATES")
-RATE_GAP_MS = max(0, min(1000, _env_int("RATE_GAP_MS", 500)))  # v200 safe normal gap
+RATE_GAP_MS = max(0, min(2000, _env_int("RATE_GAP_MS", 350)))  # v204 balanced anti-flood gap
 CACHE_FILE = os.path.join(DATA_DIR, "cache_index.json")
 JOB_FILE = os.path.join(DATA_DIR, "job_states.json")
 # Cache chat: LOG_GROUP pehle (log copy wahi jaati hai, alag copy
@@ -804,6 +804,22 @@ WORKER_BOT_TOKEN = os.environ.get("WORKER_BOT_TOKEN", "").strip()
 # WATCH_POLL_SEC watch chakkar ka gap, UPI payment env se (code me
 # UPI ID/QR kabhi nahi, log me bhi nahi chhapta).
 STREAMING = _env_on192("STREAMING")
+# v204: private sources par bhi cached-session multi-DL + streaming ON
+# (classic single-connection har file par ExportAuthorization FloodWait
+# deta tha aur speed 1-2 MB/s tak gir jati thi). Band karna ho to env = 0.
+PRIVATE_MULTI_DL = _env_on192("PRIVATE_MULTI_DL")
+PRIVATE_STREAMING = _env_on192("PRIVATE_STREAMING")
+# v204: per-file "Preparing..." card delete+recreate har file par 4-5
+# extra API calls karta tha (FloodWait ka bada reason), jabki live card
+# edit waise hi band hai. Default OFF; chahiye to PER_FILE_CARD=1.
+PER_FILE_CARD = os.environ.get("PER_FILE_CARD", "0").strip() not in ("0", "false", "False", "")
+# v204: Koyeb Free (512MB RAM / 0.1 vCPU) par 16 threads/client bhaari
+# padte hain; 4 update workers kaafi hain (transfers alag sessions se hote hain).
+CLIENT_WORKERS = max(2, min(16, _env_int("CLIENT_WORKERS", 4)))
+# v204: part timeout (Koyeb Free CPU/network jitter par false timeout kam)
+DL_PART_TIMEOUT = max(20, min(120, _env_int("DL_PART_TIMEOUT", 45)))
+# v204: single FloodWait wait-and-retry cap (seconds)
+FLOOD_WAIT_CAP = max(60, min(7200, _env_int("FLOOD_WAIT_CAP", 900)))
 WATCH_POLL_SEC = max(20, min(3600, _env_int("WATCH_POLL_SEC", 60)))
 WATCH_FILE = os.path.join(DATA_DIR, "watch.json")
 PAY_FILE = os.path.join(DATA_DIR, "payments.json")
@@ -1000,17 +1016,26 @@ async def _save_and_backup(path, data):
         return False
 
 
+_BACKUP_HIGH_CHURN = frozenset({
+    "batch_resume.json", "clone_resume.json", "copied_ids.json",
+    "job_states.json", "cache_index.json", "user_topics.json",
+    "dest_topics.json", "paused_users.json",
+})
+
+
 def _schedule_backup(fname, path):
-    """v172: backup upload coalesce karo — bade batch me har save par
-    backup group par task ki bheed nahi lagegi."""
+    """v172/v204: backup upload coalesce karo — high-churn batch files
+    30s me ek baar upload hongi (pehle har 2s upload se FloodWait aata tha).
+    Critical auth/billing files (sessions/allowed/subs) 3s me backup hongi."""
     if fname in _BACKUP_PENDING:
         _BACKUP_DIRTY.add(fname)
         return
+    _delay = 30 if fname in _BACKUP_HIGH_CHURN else 3
 
     async def _debounced():
         try:
             while True:
-                await asyncio.sleep(2)
+                await asyncio.sleep(_delay)
                 _BACKUP_DIRTY.discard(fname)
                 await _backup_upload(fname, path)
                 if fname not in _BACKUP_DIRTY:
@@ -1319,7 +1344,7 @@ app = Client(
     api_id=API_ID,
     api_hash=API_HASH,
     bot_token=BOT_TOKEN,
-    workers=16,
+    workers=CLIENT_WORKERS,
     sleep_threshold=60,
 )
 
@@ -1330,7 +1355,7 @@ if SESSION_STRING and len(SESSION_STRING) > 30:
         api_id=API_ID,
         api_hash=API_HASH,
         session_string=SESSION_STRING,
-        workers=16,
+        workers=CLIENT_WORKERS,
         sleep_threshold=60,
     )
 
@@ -1580,6 +1605,7 @@ def _install_bold(client):
                 client, caption, parse_mode, caption_entities)
         except Exception:
             _t, _pm, _ents = caption, parse_mode, caption_entities
+        await _rate_wait()  # v204: photo sends also respect rate gap
         try:
             return await _orig_send_photo(
                 chat_id, photo, caption=_t, parse_mode=_pm,
@@ -1751,8 +1777,8 @@ async def _flood_notify199(seconds, where=""):
             pass
 
 
-async def _flood_sleep(seconds, cancel_event=None, cap=300, stats=None):
-    """v172: FloodWait wait cap ke saath. Cap se bada wait ho to False
+async def _flood_sleep(seconds, cancel_event=None, cap=None, stats=None):
+    """v172/v204: FloodWait wait cap ke saath. Cap se bada wait ho to False
     (caller file fail/skip gin kar aage badhega, batch ghanton nahi atkega).
     Cancel event set ho to beech me ruk jayega.
     v173: stats diya ho to card par FloodWait countdown live dikhega,
@@ -1761,10 +1787,9 @@ async def _flood_sleep(seconds, cancel_event=None, cap=300, stats=None):
         seconds = int(seconds)
     except Exception:
         seconds = 60
-    if seconds > 7200:
-        # v200: 2 ghante se bada wait ho tabhi file chhodo,
-        # warna wait karke wahi file dobara — skip nahi hogi
-        print(f"[FLOOD] wait {seconds}s bahut bada — file fail gini jayegi", flush=True)
+    _cap = FLOOD_WAIT_CAP if cap is None else int(cap)
+    if _cap > 0 and seconds > _cap:
+        print(f"[FLOOD] wait {seconds}s cap {_cap}s se bada — file fail gini jayegi", flush=True)
         _safe_task(_flood_notify199(seconds, "bahut bada wait"), "flood-notify")
         if stats is not None:
             _set_activity(stats, f"⚠️ FloodWait {_flood_human199(seconds)}")
@@ -2490,7 +2515,7 @@ async def _get_userbot_locked(uid):
             api_id=API_ID,
             api_hash=API_HASH,
             session_string=sess,
-            workers=16,
+            workers=CLIENT_WORKERS,
             sleep_threshold=60,
         )
         try:
@@ -3105,8 +3130,9 @@ async def _update_batch_status(status_msg, stats, force=False,
     v173: har 1 sec me max 1 edit, card par control button bhi rahenge,
     aur abhi chal rahi file ka hua/baki/speed bhi dikhega."""
     now = time.time()
+    _min_gap = max(3.0, float(PROGRESS_EVERY))
     async with stats.lock:
-        if not force and (now - stats._last_status_update) < 1:
+        if not force and (now - stats._last_status_update) < _min_gap:
             return
         stats._last_status_update = now
     _kb = (_control_kb(stats.uid, skip_folder=skip_folder)
@@ -3794,9 +3820,9 @@ async def download_file_classic(user_client, info, prog_msg, stats=None, uid=Non
 # har file classic download par naya ExportAuthorization mangti thi (FloodWait).
 # 3 parts = v47 wala safe level (6 se flood badhta hai), delivery order sequential hi rahega.
 # Keep a conservative ceiling: higher concurrency caused repeated
-# GetFile timeouts on the deployed host. MULTI_PARTS=2 remains available
-# for unstable routes; any larger env value is capped at 3.
-MULTI_PARTS = max(1, min(2, _env_int("MULTI_PARTS", 2)))  # v203: stable DC sessions, max 2 parallel parts
+# v204: default 3 (range 1..4) — cached DC sessions + shared DC FloodWait
+# cooldown keeps downloads fast AND prevents FloodWait storms.
+MULTI_PARTS = max(1, min(4, _env_int("MULTI_PARTS", 3)))  # v204: fast + safe via DC cooldown
 # v52: 10MB -> 1MB. 2026-10-28 logs me 5-9MB ke BIJZLI PDF (DC4) classic
 # path par ja rahe the, aur classic download_media HAR file par DC4 ko
 # naya auth-export karta hai -> ExportAuthorization FloodWait (121s...).
@@ -3814,6 +3840,89 @@ MULTI_CHUNK = 1024 * 1024  # 1MB parts (Pyrogram ke get_file jaisa)
 _MEDIA_SESSION_CACHE = {}  # (id(client), dc_id) -> Session
 _MEDIA_SESSION_LOCK = asyncio.Lock()  # v141: ek saath kai session na banein
 _MULTI_DL_LOCK = asyncio.Semaphore(PARALLEL_FILES)  # v193: PARALLEL_FILES jitne multi-download ek saath (default 1 = purana)
+
+# --- v204: SHARED PER-DC FLOODWAIT COORDINATION & ADAPTIVE PACING ---
+# Jab kisi DC par ek part ko FloodWait milta hai to baaki sibling parts
+# bhi us cooldown tak ruk jaate hain — request pile-up se bada FloodWait
+# nahi banta. Clean parts ke baad gap dheere-dheere 0 par wapas aa jata hai.
+_DC_FLOOD_UNTIL = {}   # (id(client), dc_id) -> monotonic timestamp
+_DC_PART_GAP = {}      # (id(client), dc_id) -> extra seconds between parts (0..2.0)
+_DC_OK_STREAK = {}     # (id(client), dc_id) -> consecutive clean parts
+_FILE_REF_MARKERS = ("file_reference_expired", "file_reference_invalid", "file_reference_empty")
+
+
+def _is_file_ref_error(e):
+    if e is None:
+        return False
+    try:
+        _t = str(e).lower()
+    except Exception:
+        return False
+    return any(m in _t for m in _FILE_REF_MARKERS)
+
+
+async def _dc_wait_cooldown(client, dc_id, cancel_event=None, stats=None, apply_gap=True):
+    """Is DC par agar koi FloodWait cooldown ya adaptive gap chal raha hai
+    to cleanly wait karo (cancel_event ko turant honor karta hai)."""
+    key = (id(client), dc_id)
+    now = time.monotonic()
+    until = _DC_FLOOD_UNTIL.get(key, 0.0)
+    if until > now:
+        wait_s = until - now
+        if stats is not None:
+            _set_activity(stats, f"⏸️ DC{dc_id} cooldown {_flood_human199(wait_s)}")
+        while wait_s > 0:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            _step = min(1.0, wait_s)
+            await asyncio.sleep(_step)
+            wait_s = _DC_FLOOD_UNTIL.get(key, 0.0) - time.monotonic()
+    if apply_gap:
+        _gap = _DC_PART_GAP.get(key, 0.0)
+        if _gap > 0.0:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            await asyncio.sleep(_gap)
+    return True
+
+
+def _dc_note_flood(client, dc_id, seconds, uid=None):
+    """Is DC par FloodWait laga — sab sibling workers ko pause karo aur
+    thoda per-part spacing badhao taaki dobara flood na lage."""
+    key = (id(client), dc_id)
+    try:
+        secs = max(1, int(seconds))
+    except Exception:
+        secs = 15
+    jitter = random.uniform(1.0, 3.5) if secs <= 60 else random.uniform(2.0, 5.0)
+    target = time.monotonic() + secs + jitter
+    if target > _DC_FLOOD_UNTIL.get(key, 0.0):
+        _DC_FLOOD_UNTIL[key] = target
+    prev_gap = _DC_PART_GAP.get(key, 0.0)
+    _DC_PART_GAP[key] = min(2.0, max(0.2, prev_gap * 1.6 + 0.2))
+    _DC_OK_STREAK[key] = 0
+    if uid is not None:
+        _gap_flood(uid)
+    print(f"[DC{dc_id}] FloodWait {secs}s (+{jitter:.1f}s jitter) — "
+          f"cooldown set, part-gap={_DC_PART_GAP[key]:.2f}s", flush=True)
+    return secs + jitter
+
+
+def _dc_note_ok(client, dc_id):
+    """Clean part milne par adaptive part-gap ko dheere-dheere 0 par lao."""
+    key = (id(client), dc_id)
+    if _DC_PART_GAP.get(key, 0.0) <= 0.0:
+        return
+    streak = _DC_OK_STREAK.get(key, 0) + 1
+    _DC_OK_STREAK[key] = streak
+    if streak >= 6:
+        _DC_OK_STREAK[key] = 0
+        _ng = max(0.0, _DC_PART_GAP[key] - 0.15)
+        if _ng <= 0.01:
+            _DC_PART_GAP.pop(key, None)
+        else:
+            _DC_PART_GAP[key] = _ng
+
 
 # v94: network-reset pehchano — ye transient hai (FloodWait/406 jaisa
 # permanent nahi), isliye is par retry + backoff banta hai.
@@ -3845,6 +3954,32 @@ async def _stop_session_quietly(sess):
         pass
 
 
+def _evict_single_media_session(user_client, dc_id, bad_sess):
+    """v204: Sirf toote hue EK session ko pool se hatao — baaki healthy
+    sessions zinda rahenge, isliye ExportAuthorization FloodWait nahi hoga."""
+    if bad_sess is None:
+        return
+    key = (id(user_client), dc_id)
+    pool = _MEDIA_POOL_CACHE.get(key)
+    removed = False
+    if pool and bad_sess in pool:
+        try:
+            pool.remove(bad_sess)
+            removed = True
+        except ValueError:
+            pass
+    if _MEDIA_SESSION_CACHE.get(key) is bad_sess:
+        _MEDIA_SESSION_CACHE.pop(key, None)
+        removed = True
+    if removed:
+        try:
+            loop = asyncio.get_event_loop()
+            if loop.is_running():
+                loop.create_task(_stop_session_quietly(bad_sess))
+        except Exception:
+            pass
+
+
 def _evict_media_sessions(user_client, dc_id=None):
     """Cache se session(s) hatao (stale/broken hone par)."""
     for k in [k for k in list(_MEDIA_POOL_CACHE)
@@ -3872,22 +4007,15 @@ def _evict_media_sessions(user_client, dc_id=None):
 # Kurigram ka save_file badi file ko 4 workers se upload karta hai,
 # par saare workers EK hi media session (connection) par chalte hain —
 # speed usi ek connection ki limit par ruk jati hai. Ye wrapper badi
-# files (>10MB) ko 3 alag media sessions se parallel parts me upload
+# files (>10MB) ko alag media sessions se parallel parts me upload
 # karta hai (jaise multi download hota hai). FloodWait aaye to worker
-# usi part ko wait karke retry karta hai — file fail nahi hoti.
-# UPLOAD_WORKERS env se 1..4 badla ja sakta hai (default 3); kabhi
-# FloodWait zyada aaye to Koyeb env me UPLOAD_WORKERS=2 kar dena,
-# code badalne ki zaroorat nahi. 1 = stock save_file (koi badlav nahi).
-# v141: default 3->2, connection par bojh kam. Zyada rukawat aaye to
-# env UPLOAD_WORKERS=1 (stock upload) kar dena.
-UPLOAD_WORKERS = max(1, min(2, _env_int("UPLOAD_WORKERS", 2)))  # v203: reduce FloodWait pressure
+# shared DC cooldown ke saath wait karke retry karta hai — file fail nahi hoti.
+# UPLOAD_WORKERS env se 1..4 badla ja sakta hai (default 3); 1 = stock save_file.
+UPLOAD_WORKERS = max(1, min(4, _env_int("UPLOAD_WORKERS", 3)))  # v204: fast + safe via DC cooldown
 # v177: Telethon fast_upload jaisa tez upload Pyrogram par hi —
-# har media session par ek saath itne parts hawa me (default 2,
-# kul max 8). FloodWait zyada aaye to env UPLOAD_PARTS_PER_SESSION=1
-# kar do, purana behaviour wapas. Telethon nahi joda: session string
-# Pyrogram format ki hai, Telethon me seedha nahi chalti aur dusra
-# client same account par AUTH_KEY_DUPLICATED ka risk lata.
-UPLOAD_PARTS_PER_SESSION = max(1, min(2, _env_int("UPLOAD_PARTS_PER_SESSION", 1)))  # v203: one in-flight part/session
+# har media session par ek saath itne parts hawa me (default 1,
+# max 2). FloodWait zyada aaye to env UPLOAD_PARTS_PER_SESSION=1 hi rakho.
+UPLOAD_PARTS_PER_SESSION = max(1, min(2, _env_int("UPLOAD_PARTS_PER_SESSION", 1)))  # v204: one in-flight part/session default
 _UPLOAD_PART_SIZE = 512 * 1024  # SaveBigFilePart ki part size (Kurigram jaisi)
 
 
@@ -3933,9 +4061,8 @@ async def _parallel_save_file(client, orig_save_file, path, file_id=None,
                                     progress=progress,
                                     progress_args=progress_args)
     try:
-        queue = asyncio.Queue()
-        for i in range(total_parts):
-            queue.put_nowait(i)
+        # v204: O(1) part counter instead of prefilling thousands of ints in a Queue
+        next_part = [0]
         done_bytes = [0]
         failures = []
         _up_start190 = time.time()
@@ -3955,59 +4082,57 @@ async def _parallel_save_file(client, orig_save_file, path, file_id=None,
                 except Exception:
                     pass
 
-        async def _worker(sess_idx):  # v190: session badal sakte hain
+        async def _worker(sess_idx):  # v190/v204: session badal sakte hain + shared DC cooldown
             sess = sessions[sess_idx % len(sessions)]
             fp = open(path, "rb")
             try:
                 while True:
-                    try:
-                        part = queue.get_nowait()
-                    except asyncio.QueueEmpty:
+                    part = next_part[0]
+                    if part >= total_parts or failures:
                         return
+                    next_part[0] = part + 1
                     fp.seek(part * _UPLOAD_PART_SIZE)
                     data = fp.read(_UPLOAD_PART_SIZE)
                     tries = 0
                     while True:
+                        await _dc_wait_cooldown(client, dc_id)
                         try:
-                            # v190: part 60s me jawab na de to atka
-                            # mana jayega — pehle ye hamesha ke liye
-                            # chup-chaap hang ho jata tha.
+                            # v190: part 60s me jawab na de to atka mana jayega
                             await asyncio.wait_for(
                                 sess.invoke(
                                     _raw.functions.upload.SaveBigFilePart(
                                         file_id=big_file_id, file_part=part,
                                         file_total_parts=total_parts,
                                         bytes=data),
-                                    retries=2),  # v141
+                                    retries=2, sleep_threshold=0),
                                 timeout=60)
+                            _dc_note_ok(client, dc_id)
                             break
                         except (TimeoutError, asyncio.TimeoutError):
                             tries += 1
                             if tries > 4:
                                 raise
-                            # v190: dusre session se retry
-                            sess = sessions[(sess_idx + tries)
-                                            % len(sessions)]
+                            sess = sessions[(sess_idx + tries) % len(sessions)]
                             print(f"[UPLOAD-STALL] part {part}: 60s "
                                   f"timeout, dusre session se retry "
                                   f"{tries}/4", flush=True)
+                            await asyncio.sleep(min(2 ** tries, 10))
                         except FloodWait as e:
                             tries += 1
                             if tries > 6:
                                 raise
-                            _w = min(int(getattr(e, "value", 5)) + 1, 40)
-                            print(f"[UPLOAD] FloodWait {_w}s — part {part} "
-                                  f"wait karke retry (file fail nahi hogi)",
-                                  flush=True)
-                            await asyncio.sleep(_w)
-                        except Exception:
+                            _fw_s = int(getattr(e, "value", 10))
+                            _dc_note_flood(client, dc_id, _fw_s)
+                            if not await _flood_sleep(_fw_s):
+                                raise
+                        except Exception as e:
                             tries += 1
                             if tries > 3:
                                 raise
-                            await asyncio.sleep(2)
+                            if _is_net_reset_error(e):
+                                sess = sessions[(sess_idx + tries) % len(sessions)]
+                            await asyncio.sleep(min(2 ** tries, 10))
                     done_bytes[0] += len(data)
-                    # v190: upload progress log me bhi dikhe, taaki
-                    # atka hai ya chal raha hai saaf pata chale.
                     _now190 = time.time()
                     if _now190 - _up_last_log190[0] >= 20:
                         _up_last_log190[0] = _now190
@@ -4019,22 +4144,17 @@ async def _parallel_save_file(client, orig_save_file, path, file_id=None,
                               flush=True)
                     await _call_progress()
             except Exception as e:
-                failures.append(e)
+                failures.append((e, sess))
             finally:
                 fp.close()
 
         # v177: har session par UPLOAD_PARTS_PER_SESSION parts ek saath
-        # (kul max 8 hawa me) — ek connection ki latency chhupti hai,
-        # upload tez hota hai. Worker queue se part uthata hai, order
-        # ka koi matlab nahi (parts number ke saath jate hain).
-        _n_workers = min(len(sessions) * UPLOAD_PARTS_PER_SESSION, 8)
+        _n_workers = min(len(sessions) * UPLOAD_PARTS_PER_SESSION, 8, total_parts)
         print(f"[UPLOAD] Parallel upload start: {file_size} bytes, "
               f"{total_parts} parts, {len(sessions)} sessions, "
               f"{_n_workers} workers", flush=True)
-        # v187: cancel/fail par upload workers bhi peeche orphan na
-        # chalein — sab cancel karke rukna confirm karo.
         _up_tasks = [asyncio.create_task(_worker(i))
-                     for i in range(_n_workers)]  # v190
+                     for i in range(_n_workers)]
         try:
             await asyncio.gather(*_up_tasks)
         except BaseException:
@@ -4044,12 +4164,11 @@ async def _parallel_save_file(client, orig_save_file, path, file_id=None,
                 *_up_tasks, return_exceptions=True))
             raise
         if failures:
-            # v177: session/connection wali galti ho to pool evict karo,
-            # agli file par fresh session banega. Baaki galti par pool
-            # waisa hi (chal raha download na mare).
-            if any(_is_net_reset_error(e) for e in failures):
-                _evict_media_sessions(client, dc_id)
-            raise failures[0]
+            # v204: sirf dead session hatao — baaki healthy pool bacha rahe
+            for _fe, _fsess in failures:
+                if _is_net_reset_error(_fe):
+                    _evict_single_media_session(client, dc_id, _fsess)
+            raise failures[0][0]
         return _raw.types.InputFileBig(
             id=big_file_id, parts=total_parts,
             name=os.path.basename(str(path)))
@@ -4080,19 +4199,30 @@ def _install_fast_upload(client):
 async def _media_session_ready(sess, timeout=45):
     """Kurigram get_session kabhi STARTING session jaldi return karta hai.
     GetFile ko aise session par invoke karne se 15s baad 'not started' aata hai.
-    Session ko ready hone ka waqt do; timeout par caller session replace kare."""
+    v204: asyncio.Event() ka bool hamesha True hota hai — is_set() check karo!"""
     deadline = time.monotonic() + timeout
     last_state = None
     while time.monotonic() < deadline:
         state = getattr(sess, "state", None)
         state_name = str(getattr(state, "name", state)).upper()
         last_state = state_name
-        if state_name.endswith("STARTED") and not state_name.endswith("STARTING"):
-            return True
-        if bool(getattr(sess, "is_started", False)):
-            return True
         if state_name.endswith(("STOPPED", "CLOSED")):
             return False
+        if state_name.endswith("STARTED") and not state_name.endswith("STARTING"):
+            return True
+        _started_attr = getattr(sess, "is_started", None)
+        if _started_attr is not None:
+            if callable(getattr(_started_attr, "is_set", None)):
+                if _started_attr.is_set():
+                    return True
+            elif callable(_started_attr):
+                try:
+                    if _started_attr():
+                        return True
+                except Exception:
+                    pass
+            elif _started_attr is True:
+                return True
         await asyncio.sleep(0.25)
     print(f"[POOL] media session ready timeout; state={last_state}", flush=True)
     return False
@@ -4124,9 +4254,11 @@ async def _get_media_session(user_client, dc_id):
                     f"DC{dc_id} media session STARTED nahi hua")
             except FloodWait as e:
                 last_error = e
-                print(f"[POOL] auth FloodWait {e.value}s; exact wait ke baad retry",
+                _dc_note_flood(user_client, dc_id, e.value)
+                print(f"[POOL] auth FloodWait {e.value}s; wait ke baad retry",
                       flush=True)
-                await _flood_sleep(e.value, cap=86400)
+                if not await _flood_sleep(e.value):
+                    break
             except Exception as e:
                 last_error = e
                 print(f"[POOL] media session retry {attempt+1}/3: {e}",
@@ -4140,7 +4272,8 @@ _MEDIA_POOL_CACHE = {}
 
 async def _get_media_pool(user_client, dc_id, n=2):
     """Sirf fully STARTED media sessions return karo; stale/STARTING pool
-    cache se nikaal kar fresh connection banao."""
+    cache se nikaal kar fresh connection banao.
+    v204: FloodWait retries bounded hain — infinite loop nahi hoga."""
     key = (id(user_client), dc_id)
     pool = _MEDIA_POOL_CACHE.get(key) or []
     if pool and len(pool) >= n:
@@ -4160,6 +4293,7 @@ async def _get_media_pool(user_client, dc_id, n=2):
                 await _stop_session_quietly(sess)
         pool = valid
         _MEDIA_POOL_CACHE[key] = pool
+        _fw_retries = 0
         while len(pool) < n:
             try:
                 sess = await user_client.get_session(
@@ -4169,9 +4303,18 @@ async def _get_media_pool(user_client, dc_id, n=2):
                     raise RuntimeError(f"DC{dc_id} media session STARTING se aage nahi badha")
                 pool.append(sess)
             except FloodWait as e:
-                print(f"[POOL] session FloodWait {e.value}s — wait karke retry",
+                _fw_retries += 1
+                _dc_note_flood(user_client, dc_id, e.value)
+                print(f"[POOL] session FloodWait {e.value}s ({_fw_retries}/3)",
                       flush=True)
-                await _flood_sleep(e.value, cap=86400)
+                # Agar kam se kam 1 healthy session hai to aur session
+                # banana chhod do — ExportAuthorization FloodWait na badhao!
+                if pool:
+                    print(f"[POOL] reusing {len(pool)} existing DC{dc_id} session(s) to avoid FloodWait",
+                          flush=True)
+                    break
+                if _fw_retries >= 3 or not await _flood_sleep(e.value):
+                    break
             except Exception as e:
                 print(f"[POOL] session create/ready fail: {e}", flush=True)
                 break
@@ -4182,9 +4325,10 @@ async def _get_media_pool(user_client, dc_id, n=2):
         return pool[:n]
 
 
-async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, dm_prog=None):
-    """Ek file ke parts concurrent fetch karo. Success par dl_path,
-    kisi bhi failure par exception (caller classic fallback lega)."""
+async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, dm_prog=None, cancel_event=None):
+    """Ek file ke parts concurrent fetch karo (v204: O(1) worker pool + shared
+    DC FloodWait cooldown + safe single-session eviction). Success par dl_path,
+    kisi bhi failure par exception (caller refresh ya classic fallback lega)."""
     from pyrogram import raw as _raw
     from pyrogram.file_id import FileId, FileType
 
@@ -4206,148 +4350,151 @@ async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, d
             file_reference=fid.file_reference, thumb_size=fid.thumbnail_size)
 
     dc_id = fid.dc_id
-    # v155: 4 connections ka pool — parts inpar bante hain
-    pool = await _get_media_pool(user_client, dc_id, n=MULTI_PARTS)  # v191: har part ko apna session
-    session = pool[0]
+    pool = await _get_media_pool(user_client, dc_id, n=MULTI_PARTS)
     tmpdir = tempfile.mkdtemp(prefix=f"vln_{msg_id}_")
     info["tmpdir"] = tmpdir
-    print(f"[DOWNLOAD] Starting msg {msg_id} ({file_size} bytes, multi)", flush=True)
-    if stats is not None:  # v159
+    print(f"[DOWNLOAD] Starting msg {msg_id} ({file_size} bytes, multi, "
+          f"DC{dc_id}, {len(pool)} sessions)", flush=True)
+    if stats is not None:
         stats.activity = f"📥 Download shuru • {file_size / 1048576:.0f} MB"
         stats.activity_time = time.time()
     dl_path = os.path.join(tmpdir, info["file_name"])
+    _bad_session = [None]
     try:
         n_parts = (file_size + MULTI_CHUNK - 1) // MULTI_CHUNK
-        _wave_parts = [MULTI_PARTS]  # v141: reset aaya to 1 ho jayega
+        next_part = [0]
         downloaded = [0]
         start_time = time.time()
         last_update = [time.time()]
-        _last_log = [time.time()]  # v152: har 20s log line
-        label = f"📥 Downloading • ID `{msg_id}` • {info.get('file_name', 'file')}"  # v174
+        _last_log = [time.time()]
+        label = f"📥 Downloading • ID `{msg_id}` • {info.get('file_name', 'file')}"
+        _worker_count = min(MULTI_PARTS, max(1, len(pool)), n_parts)
         f = open(dl_path, "wb")
         try:
-            # v154 SPEED PIPELINE: wave system me sabse dheema part poori
-            # wave ko rokta tha (5 parts, phir wait). Ab continuous hai —
-            # ek part khatam hote hi agla turant shuru, ek time par
-            # MULTI_PARTS*2 parts hawa me. Door ke server (Frankfurt)
-            # par latency chhup jati hai, speed badhti hai.
-            _sem = asyncio.Semaphore(MULTI_PARTS)  # v166: 12 parts hawa me the, wahi stall ki jad thi
-
-            async def _fetch_part(p):
-                    offset = p * MULTI_CHUNK
-                    for attempt in range(6):  # v203
-                        # v187: har retry dusre pool session se — timeout
-                        # wala session jam ho sakta hai, usi par retry
-                        # matlab queue me ek aur request jodna.
-                        session = pool[(p + attempt) % len(pool)]
-                        try:
-                            # v152: part par 60s timeout — hang hua part
-                            # poori wave ko rok deta tha, download ruka
-                            # lagta tha. Timeout = fresh session retry.
-                            r = await asyncio.wait_for(
-                                session.invoke(
-                                    _raw.functions.upload.GetFile(
-                                        location=location, offset=offset,
-                                        limit=MULTI_CHUNK),
-                                    retries=2,
-                                    sleep_threshold=25),  # v166
-                                timeout=35)  # v203: Koyeb/DC latency par false timeout kam
-                            break
-                        except FloodWait as e:
-                            if attempt == 5:  # v203
-                                raise
-                            if stats is not None:  # v158
-                                stats.activity = (f"⏸️ Telegram wait "
-                                                  f"{e.value}s, phir download "
-                                                  f"chalega")
-                                stats.activity_time = time.time()
-                            if not await _flood_sleep(e.value, cap=86400):  # v203: honor full Telegram wait
-                                raise
-                        except (asyncio.TimeoutError, TimeoutError):
-                            if attempt == 5:  # v203
-                                raise
-                            print(f"[STALL] part {p} msg {msg_id}: 35s "
-                                  f"timeout, dusre session se retry "
-                                  f"{attempt + 1}/4", flush=True)
-                            if stats is not None:  # v158
-                                stats.activity = ("⚠️ Download ka ek hissa "
-                                                  "atka, retry chal raha hai")
-                                stats.activity_time = time.time()
-                            await asyncio.sleep(min(2 ** attempt, 15))  # v203 exponential backoff
-                        except Exception as e:
-                            # v94: ConnectionReset / BrokenPipe par turant
-                            # fail mat karo — purani dead session hatao,
-                            # 2s phir 5s ruk kar fresh session se retry.
-                            if not _is_net_reset_error(e) or attempt == 5:
-                                raise
-                            _wave_parts[0] = 1  # v141: bache parts ek-ek karke
-                            _wait = min(2 ** (attempt + 1), 20)
-                            print(f"[NET] part {p} msg {msg_id}: reset "
-                                  f"({e}), {_wait}s ruk kar fresh session "
-                                  f"se retry {attempt + 1}/2", flush=True)
-                            if stats is not None:  # v158
-                                stats.activity = ("⚠️ Connection toota, "
-                                                  "dobara jod raha hai")
-                                stats.activity_time = time.time()
-                            await asyncio.sleep(_wait)  # v157
-                    if isinstance(r, _raw.types.upload.File):
-                        return p, r.bytes
-                    raise RuntimeError(
-                        "multi: unexpected response "
-                        f"{type(r).__name__} (CDN redirect -> classic)")
-
-            async def _run_part(p):
-                async with _sem:
-                    _p, _data = await _fetch_part(p)
-                f.seek(_p * MULTI_CHUNK)
-                f.write(_data)
-                downloaded[0] += len(_data)
-                if time.time() - _last_log[0] >= 10:  # v158
-                    _last_log[0] = time.time()
-                    _el = max(time.time() - start_time, 0.1)
-                    print(f"[DOWNLOAD] msg {msg_id}: "
-                          f"{downloaded[0] * 100 // max(file_size, 1)}% "
-                          f"({downloaded[0] / 1048576:.0f}/"
-                          f"{file_size / 1048576:.0f} MB, "
-                          f"{downloaded[0] / _el / 1048576:.1f} MB/s)",
-                          flush=True)
-                    if stats is not None:  # v156 background DL bot par dikhe
-                        try:
-                            _spd = downloaded[0] / _el
-                            _eta = int(max(file_size - downloaded[0], 0)
-                                       / max(_spd, 1))
-                            stats.activity = (
-                                f"📥 Background download "
-                                f"{downloaded[0] * 100 // max(file_size, 1)}% "
-                                f"({downloaded[0] / 1048576:.0f}/"
-                                f"{file_size / 1048576:.0f} MB) • "
-                                f"{_spd / 1048576:.1f} MB/s • "
-                                f"bacha ~{time_formatter(_eta * 1000)}")
+            async def _fetch_part(p, worker_idx):
+                offset = p * MULTI_CHUNK
+                for attempt in range(6):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise asyncio.CancelledError()
+                    if not await _dc_wait_cooldown(
+                            user_client, dc_id, cancel_event=cancel_event, stats=stats):
+                        raise asyncio.CancelledError()
+                    session = pool[(worker_idx + attempt) % len(pool)]
+                    try:
+                        # v204: sleep_threshold=0 so FloodWait is NEVER swallowed
+                        # inside DL_PART_TIMEOUT and misreported as a stall timeout.
+                        r = await asyncio.wait_for(
+                            session.invoke(
+                                _raw.functions.upload.GetFile(
+                                    location=location, offset=offset,
+                                    limit=MULTI_CHUNK),
+                                retries=2,
+                                sleep_threshold=0),
+                            timeout=DL_PART_TIMEOUT)
+                        _dc_note_ok(user_client, dc_id)
+                        break
+                    except FloodWait as e:
+                        if attempt == 5:
+                            raise
+                        _fw_s = int(getattr(e, "value", 10))
+                        _dc_note_flood(user_client, dc_id, _fw_s, uid=uid)
+                        if stats is not None:
+                            stats.activity = (f"⏸️ Telegram wait "
+                                              f"{_fw_s}s, phir download chalega")
                             stats.activity_time = time.time()
+                        if not await _flood_sleep(_fw_s, cancel_event=cancel_event, stats=stats):
+                            raise
+                    except (asyncio.TimeoutError, TimeoutError):
+                        if attempt == 5:
+                            _bad_session[0] = session
+                            raise
+                        print(f"[STALL] part {p} msg {msg_id}: {DL_PART_TIMEOUT}s "
+                              f"timeout, dusre session se retry "
+                              f"{attempt + 1}/5", flush=True)
+                        if stats is not None:
+                            stats.activity = ("⚠️ Download ka ek hissa "
+                                              "atka, retry chal raha hai")
+                            stats.activity_time = time.time()
+                        await asyncio.sleep(min(2 ** attempt, 12))
+                    except Exception as e:
+                        # v204: stale file_reference par retry bekaar — turant
+                        # upar bhejo taaki download_file fresh reference fetch kare.
+                        if _is_file_ref_error(e):
+                            raise
+                        if not _is_net_reset_error(e) or attempt == 5:
+                            if _is_net_reset_error(e):
+                                _bad_session[0] = session
+                            raise
+                        _wait = min(2 ** (attempt + 1), 15)
+                        print(f"[NET] part {p} msg {msg_id}: reset "
+                              f"({e}), {_wait}s ruk kar retry {attempt + 1}/5",
+                              flush=True)
+                        if stats is not None:
+                            stats.activity = ("⚠️ Connection toota, "
+                                              "dobara jod raha hai")
+                            stats.activity_time = time.time()
+                        await asyncio.sleep(_wait)
+                if isinstance(r, _raw.types.upload.File):
+                    return p, r.bytes
+                raise RuntimeError(
+                    "multi: unexpected response "
+                    f"{type(r).__name__} (CDN redirect -> classic)")
+
+            async def _worker(worker_idx):
+                # v204: O(1) persistent worker pulling parts sequentially
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise asyncio.CancelledError()
+                    p = next_part[0]
+                    if p >= n_parts:
+                        return
+                    next_part[0] = p + 1
+                    _p, _data = await _fetch_part(p, worker_idx)
+                    f.seek(_p * MULTI_CHUNK)
+                    f.write(_data)
+                    downloaded[0] += len(_data)
+                    if time.time() - _last_log[0] >= 10:
+                        _last_log[0] = time.time()
+                        _el = max(time.time() - start_time, 0.1)
+                        print(f"[DOWNLOAD] msg {msg_id}: "
+                              f"{downloaded[0] * 100 // max(file_size, 1)}% "
+                              f"({downloaded[0] / 1048576:.0f}/"
+                              f"{file_size / 1048576:.0f} MB, "
+                              f"{downloaded[0] / _el / 1048576:.1f} MB/s)",
+                              flush=True)
+                        if stats is not None:
+                            try:
+                                _spd = downloaded[0] / _el
+                                _eta = int(max(file_size - downloaded[0], 0)
+                                           / max(_spd, 1))
+                                stats.activity = (
+                                    f"📥 Background download "
+                                    f"{downloaded[0] * 100 // max(file_size, 1)}% "
+                                    f"({downloaded[0] / 1048576:.0f}/"
+                                    f"{file_size / 1048576:.0f} MB) • "
+                                    f"{_spd / 1048576:.1f} MB/s • "
+                                    f"bacha ~{time_formatter(_eta * 1000)}")
+                                stats.activity_time = time.time()
+                            except Exception:
+                                pass
+                    if prog_msg is not None or stats is not None or dm_prog is not None:
+                        try:
+                            await progress_bar(
+                                min(downloaded[0], file_size), file_size,
+                                prog_msg, start_time, last_update, label,
+                                stats, uid, bot_client, dm_prog)
                         except Exception:
                             pass
-                if prog_msg is not None or stats is not None or dm_prog is not None:  # v174: pinned card bar bhi chale
-                    try:
-                        await progress_bar(
-                            min(downloaded[0], file_size), file_size,
-                            prog_msg, start_time, last_update, label,
-                            stats, uid, bot_client, dm_prog)
-                    except Exception:
-                        pass
 
-            # v187: tasks haath me rakho — ek part fail/cancel ho to
-            # baaki sab cancel karke unke rukne ka wait karo. Pehle
-            # gather pehli galti par bahar aa jata tha aur baaki parts
-            # peeche orphan chalti rehti thi (stall cascade ki jad).
-            _part_tasks = [asyncio.create_task(_run_part(p))
-                           for p in range(n_parts)]
+            _worker_tasks = [asyncio.create_task(_worker(i))
+                             for i in range(_worker_count)]
             try:
-                await asyncio.gather(*_part_tasks)
+                await asyncio.gather(*_worker_tasks)
             except BaseException:
-                for _t in _part_tasks:
+                for _t in _worker_tasks:
                     _t.cancel()
                 await asyncio.shield(asyncio.gather(
-                    *_part_tasks, return_exceptions=True))
+                    *_worker_tasks, return_exceptions=True))
                 raise
         finally:
             f.close()
@@ -4357,13 +4504,18 @@ async def _download_multi(user_client, info, prog_msg, stats, uid, bot_client, d
                 f"!= {file_size}")
         return dl_path
     except BaseException as e:
-        # FloodWait transient hai — session cache me hi rehne do. Baaki
-        # failure par session stale ho sakta hai, evict kar do.
-        if not isinstance(e, FloodWait):
-            if _is_net_reset_error(e):
-                print(f"[NET] multi fail msg {msg_id}: {e} — session "
-                      f"evicted, classic fallback", flush=True)
-            _evict_media_sessions(user_client, dc_id)
+        # v204: CancelledError / FloodWait / expired file_ref / CDN redirect /
+        # size mismatch par healthy media session pool KABHI mat udao —
+        # warna agli file par ExportAuthorization FloodWait lagta tha!
+        if (not isinstance(e, (FloodWait, asyncio.CancelledError))
+                and not _is_file_ref_error(e)
+                and _is_net_reset_error(e)):
+            print(f"[NET] multi fail msg {msg_id}: {e} — broken session "
+                  f"evicted, classic fallback", flush=True)
+            if _bad_session[0] is not None:
+                _evict_single_media_session(user_client, dc_id, _bad_session[0])
+            else:
+                _evict_media_sessions(user_client, dc_id)
         try:
             shutil.rmtree(tmpdir, ignore_errors=True)
         except Exception:
@@ -4422,9 +4574,10 @@ def _flood_seconds(err_text):
 
 
 def _is_public_source202(info):
-    """v202: fast download sirf public group/channel par (user ka
-    order). Public = chat ka username hai. Private/protected par
-    normal stock download chalega, constant speed, flood kam."""
+    """v202/v204: public = chat ka username hai. Private/protected sources
+    par cached-session multi-DL aur streaming ab PRIVATE_MULTI_DL /
+    PRIVATE_STREAMING env se controlled hain (default ON — tez speed +
+    ExportAuthorization FloodWait se bachao)."""
     try:
         _chat = getattr(info.get("target_msg"), "chat", None)
         return bool(getattr(_chat, "username", None))
@@ -4433,22 +4586,9 @@ def _is_public_source202(info):
 
 
 async def download_file(user_client, info, prog_msg, stats=None, uid=None, bot_client=None, dm_prog=None, cancel_event=None):  # v172: cancel_event
-    """v41 wrapper: pehle multi-connection download try karo, fail par classic.
-    v52: FloodWait par file ko turant fail mat karo — poora wait karke
-    ek baar dobara try karo. 2026-10-28 logs me 121s ExportAuthorization
-    FloodWait par file turant fail ho rahi thi (wrapper sirf
-    FILE_REFERENCE_EXPIRED par retry karta tha).
-    File order abhi bhi sequential hai — sirf ek file ke parts parallel aate hain.
-    v47: agar download FILE_REFERENCE_EXPIRED se fail ho, to ek baar fresh
-    reference lekar retry karo (purane reference par dobara try karna bekaar
-    hai — multi aur classic dono wahi stale reference use karte the).
-    v53: do naye cover. (1) PROACTIVE: reference 30 min se purana ho
-    (chunk fetch ke baad lambi throttling) to download se PEHLE hi fresh
-    fetch karo — fail hone ka wait mat karo. (2) SIZE-MISMATCH bhi stale
-    hai: 2026-10-28 05:45 me expired error ke baad download ne khaali
-    file ko success maan liya tha, isliye v47 ka expired-check kabhi chala
-    hi nahi (koi [REFETCH] line nahi aayi). Ab size mismatch / 0-byte par
-    bhi fresh fetch + retry hoga, sirf expired string par nahi."""
+    """v41/v204 wrapper: pehle multi-connection download (public + private
+    jab PRIVATE_MULTI_DL=1), fail par classic. FloodWait par capped wait +
+    retry; stale FILE_REFERENCE_EXPIRED par turant refresh + retry."""
     msg_id = info.get("msg_id")
     # v172: disk space check — jagah na ho to download shuru hi mat karo
     _fsize = info.get("file_size", 0) or 0
@@ -4466,17 +4606,18 @@ async def download_file(user_client, info, prog_msg, stats=None, uid=None, bot_c
     _refresh_age = _env_int("REFRESH_AGE_SEC", 1800)  # v172
 
     async def _attempt():
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        _allow_multi = PRIVATE_MULTI_DL or _is_public_source202(info)
         if (user_client and info.get("target_msg")
                 and info.get("file_id")
-                and _is_public_source202(info)
+                and _allow_multi
                 and (info.get("file_size", 0) or 0) >= MULTI_MIN_SIZE):
             try:
-                # v141: prefetch (agli file) aur current file ka
-                # download ek saath GetFile na marein — ek time par ek.
                 async with _MULTI_DL_LOCK:
                     dl_path = await _download_multi(
-                        user_client, info, prog_msg, stats, uid, bot_client, dm_prog)
-                # classic jaisa tail: photo extension fix + video thumb
+                        user_client, info, prog_msg, stats, uid, bot_client,
+                        dm_prog, cancel_event=cancel_event)
                 if info.get("kind") == "photo" and not dl_path.lower().endswith(
                         (".jpg", ".jpeg", ".png", ".webp")):
                     try:
@@ -4496,8 +4637,17 @@ async def download_file(user_client, info, prog_msg, stats=None, uid=None, bot_c
                 print(f"Multi download OK ({msg_id}): {info.get('file_size', 0)} "
                       f"bytes, {MULTI_PARTS} parts/file", flush=True)
                 return dl_path
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
-                info["download_error"] = str(e)  # v47: expired check ke liye
+                info["download_error"] = str(e)
+                # v204: expired file reference par classic fallback bekaar hai
+                # (same stale reference fail hoga) — turant return karo taaki
+                # niche _refresh_info chal kar fresh reference se retry kare.
+                if _is_file_ref_error(e):
+                    print(f"Multi download stale file_ref ({msg_id}): {e} — "
+                          "skipping classic, refreshing directly", flush=True)
+                    return None
                 print(f"Multi download fail ({msg_id}), classic par ja raha: {e}",
                       flush=True)
         return await download_file_classic(
@@ -4517,15 +4667,13 @@ async def download_file(user_client, info, prog_msg, stats=None, uid=None, bot_c
     result = await _attempt()
     if result:
         return result
-    # v52: FloodWait par ek baar poora wait + retry. Pyrogram sirf 60s
-    # tak ke wait khud absorb karta hai (sleep_threshold=60); usse bade
-    # wait (jaise 121s ExportAuthorization) exception bankar aate hain
-    # aur pehle file turant fail ho jati thi. Wait karke retry karne se
-    # wo file bach jayegi — wait ke dauraan batch rukega, fail nahi hoga.
+    # v52/v204: FloodWait par capped wait + retry (FLOOD_WAIT_CAP env se).
     _fw = _flood_seconds(info.get("download_error") or "")
-    if _fw is not None and _fw <= 300:  # v172: cap se bada wait nahi
+    if _fw is not None and _fw <= FLOOD_WAIT_CAP:
         print(f"[RETRY] FloodWait {msg_id}: {_fw}s wait karke dobara try",
               flush=True)
+        if uid is not None:
+            _gap_flood(uid)
         if prog_msg is not None:
             try:
                 await safe_edit(
@@ -4533,7 +4681,7 @@ async def download_file(user_client, info, prog_msg, stats=None, uid=None, bot_c
                     f"⏳ Telegram limit — {_fw}s wait, phir dobara try • ID `{msg_id}`")
             except Exception:
                 pass
-        if not await _flood_sleep(_fw, cancel_event, stats=stats):  # v172/v173: cap + cancel + countdown
+        if not await _flood_sleep(_fw, cancel_event, cap=FLOOD_WAIT_CAP, stats=stats):
             return result
         info["download_error"] = None
         info["file_path"] = None
@@ -4557,23 +4705,19 @@ async def download_file(user_client, info, prog_msg, stats=None, uid=None, bot_c
                     f"⏳ Connection reset — 8s wait, phir dobara try • ID `{msg_id}`")
             except Exception:
                 pass
-        _evict_media_sessions(user_client)
+        if cancel_event is not None and cancel_event.is_set():
+            return result
+        # v204: _download_multi already evicted the single bad session if needed;
+        # avoid wiping unrelated healthy DC pools here (prevents ExportAuthorization FloodWait).
         await asyncio.sleep(8)
         info["download_error"] = None
         info["file_path"] = None
         result = await _attempt()
         if result:
             return result
-    # v53: expired-reference case me ek baar fresh fetch + retry — AUR
-    # size-mismatch case me bhi (v52 ka classic guard khaali/galat-size
-    # file par download_error="size mismatch..." set karta hai, expired
-    # string nahi; isliye purana check us case me kabhi trigger nahi
-    # hota tha aur dobara download bhi wahi stale reference se hota tha).
-    # Baaki failures (network, deleted msg) par dobara try nahi —
-    # wo file normal fail count hogi, batch aage badhega.
+    # v53/v204: expired/invalid/empty file_reference ya size mismatch par fresh fetch + retry
     _err = info.get("download_error") or ""
-    if ("FILE_REFERENCE_EXPIRED" not in _err
-            and "size mismatch" not in _err):
+    if not _is_file_ref_error(_err) and "size mismatch" not in _err.lower():
         return result
     print(f"[REFETCH] stale reference ({msg_id}), fresh fetch karke retry "
           f"(error: {_err[:80]})", flush=True)
@@ -5095,13 +5239,25 @@ async def _transfer_fast(client, userbot, dest_chat, group_id, topic_id,
             err_out.append("transfer pehle protected wajah se band hai")
         return False
     # 1) userbot file_id BOT ko PM kare (instant)
-    try:
-        sent = await _send_by_file_id(userbot, BOT_USERNAME, kind, file_id, cap, info)
-    except Exception as e:
-        print(f"Transfer send failed ({info['msg_id']}): {e}", flush=True)
-        if err_out is not None:  # v182
-            err_out.append(f"bot ko bhejna fail: {type(e).__name__}: {e}")
-        _note_transfer_block(e, src_chat_id)
+    sent = None
+    for _t_att in range(2):
+        try:
+            sent = await _send_by_file_id(userbot, BOT_USERNAME, kind, file_id, cap, info)
+            break
+        except FloodWait as _tfw:
+            if _t_att == 0 and int(getattr(_tfw, "value", 0)) <= 60:
+                if not await _flood_sleep(_tfw.value, cap=60):
+                    return False
+                continue
+            print(f"Transfer send FloodWait ({info['msg_id']}): {_tfw}", flush=True)
+            return False
+        except Exception as e:
+            print(f"Transfer send failed ({info['msg_id']}): {e}", flush=True)
+            if err_out is not None:  # v182
+                err_out.append(f"bot ko bhejna fail: {type(e).__name__}: {e}")
+            _note_transfer_block(e, src_chat_id)
+            return False
+    if sent is None:
         return False
     # Bot ke liye transfer chat = userbot wale account ki ID (private chat
     # har taraf se dusri party ki ID se jaani jaati hai)
@@ -5118,8 +5274,20 @@ async def _transfer_fast(client, userbot, dest_chat, group_id, topic_id,
         # me jaati thi isliye clone me ye rasta use hi nahi hota tha.
         _copy_kw182 = ({"message_thread_id": int(dest_thread_id)}
                        if dest_thread_id else {})
-        copied = await client.copy_message(
-            dest_chat, peer_uid, tmid, **_copy_kw182)
+        copied = None
+        for _c_att in range(2):
+            try:
+                copied = await client.copy_message(
+                    dest_chat, peer_uid, tmid, **_copy_kw182)
+                break
+            except FloodWait as _cfw:
+                if _c_att == 0 and int(getattr(_cfw, "value", 0)) <= 60:
+                    if not await _flood_sleep(_cfw.value, cap=60):
+                        return False
+                    continue
+                raise
+        if copied is None:
+            return False
         # 3) topic me bhi — copy se mila BOT ka file_id use karke (instant)
         bot_fid = _sent_file_id(copied, kind)
         if group_id and topic_id and bot_fid:
@@ -5151,12 +5319,10 @@ async def _transfer_fast(client, userbot, dest_chat, group_id, topic_id,
 
 # --- v194 STREAMING TRANSFER ---
 # Download parts aate hi upload parts bhej do — poori file disk/RAM
-# par jama nahi hoti. Download wahi multi-part pool (alag sessions,
-# timeout+rotation), upload wahi SaveBigFilePart workers. Beech me
-# bounded queue hai (backpressure) taaki RAM na phoole. Fail ho to
-# caller purana download-phir-upload rasta chalata hai.
+# par jama nahi hoti. v204: O(1) download workers + bounded 6MB queue +
+# shared DC FloodWait cooldown + deadlock-free failure propagation.
 async def _stream_save_big(client, userbot, info, stats, uid,
-                           prog_msg, dest_prog_msg, fname):
+                           prog_msg, dest_prog_msg, fname, cancel_event=None):
     from pyrogram import raw as _raw
     from pyrogram.file_id import FileId, FileType
     file_size = info.get("file_size", 0) or 0
@@ -5172,7 +5338,8 @@ async def _stream_save_big(client, userbot, info, stats, uid,
             id=fid.media_id, access_hash=fid.access_hash,
             file_reference=fid.file_reference,
             thumb_size=fid.thumbnail_size)
-    dl_pool = await _get_media_pool(userbot, fid.dc_id, n=MULTI_PARTS)
+    dl_dc = fid.dc_id
+    dl_pool = await _get_media_pool(userbot, dl_dc, n=MULTI_PARTS)
     up_dc = await client.storage.dc_id()
     up_pool = list(await _get_media_pool(
         client, up_dc, n=UPLOAD_WORKERS))[:UPLOAD_WORKERS]
@@ -5181,15 +5348,18 @@ async def _stream_save_big(client, userbot, info, stats, uid,
     total_up = (file_size + _UPLOAD_PART_SIZE - 1) // _UPLOAD_PART_SIZE
     n_dl = (file_size + MULTI_CHUNK - 1) // MULTI_CHUNK
     big_id = client.rnd_id()
-    queue = asyncio.Queue(maxsize=16)  # ~8MB RAM me, zyada nahi
+    queue = asyncio.Queue(maxsize=12)  # v204: max ~6MB RAM on Koyeb Free 512MB
     dl_done = [0]
     up_done = [0]
+    next_dl = [0]
+    abort_err = [None]
     start = time.time()
     last_upd = [0.0]
     label = (f"🚀 Streaming Upload • ID `{msg_id}` • "
              f"{info.get('file_name', 'file')}")
     print(f"[STREAM] msg {msg_id}: {file_size} bytes, "
-          f"{n_dl} download parts -> {total_up} upload parts",
+          f"{n_dl} download parts ({len(dl_pool)} dl sess, DC{dl_dc}) -> "
+          f"{total_up} upload parts ({len(up_pool)} up sess, DC{up_dc})",
           flush=True)
     _set_activity(stats, f"⚡ Streaming • {file_size // 1048576} MB")
 
@@ -5201,10 +5371,6 @@ async def _stream_save_big(client, userbot, info, stats, uid,
         _el = max(_now - start, 0.1)
         if stats is not None:
             try:
-                # v196: card ki speed line stats.cur_speed se aati
-                # hai — streaming me wo set hi nahi ho raha tha,
-                # isliye 0.00 MB/s dikh raha tha.
-                # v199: speed smooth (EMA) — card 10/5/1 uchhlega nahi
                 _dl_now = dl_done[0] / _el
                 _ul_now = up_done[0] / _el
                 stats.dl_speed = (0.7 * stats.dl_speed + 0.3 * _dl_now
@@ -5214,8 +5380,6 @@ async def _stream_save_big(client, userbot, info, stats, uid,
                 stats.cur_speed = stats.ul_speed
                 stats.cur_done = up_done[0]
                 stats.cur_total = file_size
-                # v196: speed sirf neeche wali card line me, upar
-                # sirf download/upload percent (user ki pasand)
                 stats.activity = (
                     f"⚡ Streaming ⬇{dl_done[0] * 100 // max(file_size, 1)}% "
                     f"⬆{up_done[0] * 100 // max(file_size, 1)}%")
@@ -5230,47 +5394,78 @@ async def _stream_save_big(client, userbot, info, stats, uid,
         except Exception:
             pass
 
-    _sem = asyncio.Semaphore(MULTI_PARTS)
+    async def _put_queue_safe(item):
+        while True:
+            if abort_err[0] is not None:
+                raise abort_err[0]
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError()
+            try:
+                await asyncio.wait_for(queue.put(item), timeout=1.0)
+                return
+            except asyncio.TimeoutError:
+                continue
 
-    async def _dl_part(p):
-        async with _sem:
+    async def _dl_worker(widx):
+        # v204: O(1) persistent download worker
+        while True:
+            if abort_err[0] is not None:
+                raise abort_err[0]
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError()
+            p = next_dl[0]
+            if p >= n_dl:
+                return
+            next_dl[0] = p + 1
             offset = p * MULTI_CHUNK
-            data = None
-            for attempt in range(4):
-                sess = dl_pool[(p + attempt) % len(dl_pool)]
+            r = None
+            for attempt in range(5):
+                if abort_err[0] is not None:
+                    raise abort_err[0]
+                if not await _dc_wait_cooldown(
+                        userbot, dl_dc, cancel_event=cancel_event, stats=stats):
+                    raise asyncio.CancelledError()
+                sess = dl_pool[(widx + attempt) % len(dl_pool)]
                 try:
                     r = await asyncio.wait_for(
                         sess.invoke(
                             _raw.functions.upload.GetFile(
                                 location=location, offset=offset,
                                 limit=MULTI_CHUNK),
-                            retries=2, sleep_threshold=25),
-                        timeout=30)
+                            retries=2, sleep_threshold=0),
+                        timeout=DL_PART_TIMEOUT)
+                    _dc_note_ok(userbot, dl_dc)
                     break
                 except FloodWait as e:
-                    if attempt == 3 or not await _flood_sleep(e.value):
+                    if attempt == 4:
+                        raise
+                    _fw_s = int(getattr(e, "value", 10))
+                    _dc_note_flood(userbot, dl_dc, _fw_s, uid=uid)
+                    if not await _flood_sleep(_fw_s, cancel_event=cancel_event, stats=stats):
                         raise
                 except (asyncio.TimeoutError, TimeoutError):
-                    if attempt == 3:
+                    if attempt == 4:
                         raise
-                    print(f"[STREAM-STALL] part {p}: timeout, "
+                    print(f"[STREAM-STALL] part {p}: {DL_PART_TIMEOUT}s timeout, "
                           f"dusre session se retry {attempt + 1}/4",
                           flush=True)
-                    await asyncio.sleep(2)
+                    await asyncio.sleep(min(2 ** attempt, 10))
                 except Exception as e:
-                    if not _is_net_reset_error(e) or attempt == 3:
+                    if _is_file_ref_error(e):
                         raise
-                    await asyncio.sleep(2 if attempt == 0 else 5)
+                    if not _is_net_reset_error(e) or attempt == 4:
+                        raise
+                    await asyncio.sleep(min(2 ** (attempt + 1), 12))
             if not isinstance(r, _raw.types.upload.File):
                 raise RuntimeError("stream: CDN redirect / galat jawab")
             data = r.bytes
-        dl_done[0] += len(data)
-        # 1MB download part = 2 upload parts (512KB)
-        base = offset // _UPLOAD_PART_SIZE
-        for i in range(0, len(data), _UPLOAD_PART_SIZE):
-            await queue.put((base + i // _UPLOAD_PART_SIZE,
-                             data[i:i + _UPLOAD_PART_SIZE]))
-        await _progress()
+            dl_done[0] += len(data)
+            # 1MB download part = 2 upload parts (512KB)
+            base = offset // _UPLOAD_PART_SIZE
+            for i in range(0, len(data), _UPLOAD_PART_SIZE):
+                await _put_queue_safe((base + i // _UPLOAD_PART_SIZE,
+                                       data[i:i + _UPLOAD_PART_SIZE]))
+            await _progress()
 
     async def _up_worker(idx):
         sess = up_pool[idx % len(up_pool)]
@@ -5282,6 +5477,11 @@ async def _stream_save_big(client, userbot, info, stats, uid,
                 part, data = item
                 tries = 0
                 while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise asyncio.CancelledError()
+                    if not await _dc_wait_cooldown(
+                            client, up_dc, cancel_event=cancel_event, stats=stats):
+                        raise asyncio.CancelledError()
                     try:
                         await asyncio.wait_for(
                             sess.invoke(
@@ -5289,8 +5489,9 @@ async def _stream_save_big(client, userbot, info, stats, uid,
                                     file_id=big_id, file_part=part,
                                     file_total_parts=total_up,
                                     bytes=data),
-                                retries=2),
+                                retries=2, sleep_threshold=0),
                             timeout=60)
+                        _dc_note_ok(client, up_dc)
                         break
                     except (TimeoutError, asyncio.TimeoutError):
                         tries += 1
@@ -5300,36 +5501,65 @@ async def _stream_save_big(client, userbot, info, stats, uid,
                         print(f"[STREAM-UP-STALL] part {part}: "
                               f"timeout, dusre session se retry "
                               f"{tries}/4", flush=True)
+                        await asyncio.sleep(min(2 ** tries, 10))
                     except FloodWait as e:
                         tries += 1
                         if tries > 6:
                             raise
-                        await asyncio.sleep(
-                            min(int(getattr(e, "value", 5)) + 1, 40))
-                    except Exception:
+                        _fw_s = int(getattr(e, "value", 10))
+                        _dc_note_flood(client, up_dc, _fw_s, uid=uid)
+                        if not await _flood_sleep(_fw_s, cancel_event=cancel_event, stats=stats):
+                            raise
+                    except Exception as e:
                         tries += 1
                         if tries > 3:
                             raise
-                        await asyncio.sleep(2)
+                        if _is_net_reset_error(e):
+                            sess = up_pool[(idx + tries) % len(up_pool)]
+                        await asyncio.sleep(min(2 ** tries, 10))
                 up_done[0] += len(data)
                 await _progress()
+            except BaseException as _ue:
+                if abort_err[0] is None:
+                    abort_err[0] = _ue
+                raise
             finally:
                 queue.task_done()
 
-    _n_up = min(len(up_pool) * UPLOAD_PARTS_PER_SESSION, 8)
-    up_tasks = [asyncio.create_task(_up_worker(i))
-                for i in range(_n_up)]
-    dl_tasks = [asyncio.create_task(_dl_part(p)) for p in range(n_dl)]
+    _n_dl = min(MULTI_PARTS, max(1, len(dl_pool)), n_dl)
+    _n_up = min(len(up_pool) * UPLOAD_PARTS_PER_SESSION, 8, total_up)
+
+    async def _run_dl_group():
+        _dlt = [asyncio.create_task(_dl_worker(i)) for i in range(_n_dl)]
+        try:
+            await asyncio.gather(*_dlt)
+            for _ in range(_n_up):
+                await _put_queue_safe(None)
+        except BaseException as _de:
+            if abort_err[0] is None:
+                abort_err[0] = _de
+            for _t in _dlt:
+                _t.cancel()
+            await asyncio.shield(asyncio.gather(*_dlt, return_exceptions=True))
+            raise
+
+    dl_group = asyncio.create_task(_run_dl_group())
+    up_tasks = [asyncio.create_task(_up_worker(i)) for i in range(_n_up)]
+    all_tasks = [dl_group] + up_tasks
     try:
-        await asyncio.gather(*dl_tasks)
-        for _ in range(_n_up):
-            await queue.put(None)
-        await asyncio.gather(*up_tasks)
+        # v204: FIRST_EXCEPTION prevents deadlock if an upload worker fails
+        # while download workers are blocked waiting on a full queue!
+        _done, _pending = await asyncio.wait(
+            all_tasks, return_when=asyncio.FIRST_EXCEPTION)
+        _err = next((t.exception() for t in _done if not t.cancelled() and t.exception()), None)
+        if _err is not None:
+            raise _err
+        if _pending:
+            await asyncio.gather(*_pending)
     except BaseException:
-        for _t in dl_tasks + up_tasks:
+        for _t in all_tasks:
             _t.cancel()
-        await asyncio.shield(asyncio.gather(
-            *(dl_tasks + up_tasks), return_exceptions=True))
+        await asyncio.shield(asyncio.gather(*all_tasks, return_exceptions=True))
         raise
     if dl_done[0] != file_size or up_done[0] != file_size:
         raise RuntimeError(
@@ -5766,7 +5996,7 @@ async def upload_one(client, userbot, uid, dest_chat, topic_id, status_msg, info
             # purana rasta. Streaming fail ho to bhi purana rasta
             # apne aap chalega — file fail nahi hogi.
             _stream_ok194 = (
-                STREAMING and _is_public_source202(info)
+                STREAMING and (PRIVATE_STREAMING or _is_public_source202(info))
                 and userbot is not None
                 and kind in ("video", "document", "audio")
                 and (info.get("file_size", 0) or 0) > 10 * 1024 * 1024
@@ -5784,7 +6014,8 @@ async def upload_one(client, userbot, uid, dest_chat, topic_id, status_msg, info
                                  and s["upload_as_doc"] else kind)
                     _big194 = await _stream_save_big(
                         client, userbot, info, stats, uid,
-                        prog_msg, dest_prog_msg, _sfname194)
+                        prog_msg, dest_prog_msg, _sfname194,
+                        cancel_event=ACTIVE_BATCHES.get(uid))
                     _job_mark(info.get("job_key"),
                               info.get("msg_id"), "uploading")
                     _ssent194 = await _stream_send(
@@ -5847,7 +6078,9 @@ async def upload_one(client, userbot, uid, dest_chat, topic_id, status_msg, info
                       "downloading")  # v192
             print(f"⬇️ DOWNLOAD chal raha hai msg {info['msg_id']}", flush=True)
             # v91: fallback download bhi silent — chat me Downloading ID nahi
-            fp = await download_file(userbot, info, None, stats, uid, client)
+            fp = await download_file(
+                userbot, info, None, stats, uid, client,
+                cancel_event=ACTIVE_BATCHES.get(uid))
         if not fp:
             _clean()
             return False
@@ -7089,10 +7322,11 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
                 if needs_dl:
                     _job_mark(_dedup_k, mid, "downloading")  # v192
                 if needs_dl:
-                    await _wait_if_paused(owner_id)  # v144: pause me download bhi ruke
+                    await _wait_if_paused(owner_id, cancel_event)  # v144/v204: pause/cancel turant
                     try:
                         await download_file(
-                            fetch_client, info, prog_msg, stats, owner_id, client)
+                            fetch_client, info, prog_msg, stats, owner_id,
+                            client, cancel_event=cancel_event)
                     except Exception as e:
                         print(f"Prefetch download fail ({mid}): {e}", flush=True)
             return info
@@ -7582,10 +7816,10 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
                 # Pending-task wali file ke liye purana delete karke naya
                 # banao; inline (early) file ka prog_msg pehle se is file
                 # ka hai, use wahi rehne do taaki download progress na mite.
-                if public_fast:
-                    # v140: public instant copy par per-file card
-                    # banana-mitna hi sabse badi deri thi (4 API
-                    # call/file). Ab sirf pinned status card chalega.
+                if public_fast or not PER_FILE_CARD:
+                    # v140/v204: per-file card banana-mitana 4-5 extra API
+                    # calls/file karta tha (FloodWait ka bada reason). Sirf
+                    # pinned status card chalega; PER_FILE_CARD=1 se wapas.
                     prog_msg = None
                     dest_prog_msg = None
                 elif not early_prog:
@@ -7770,7 +8004,7 @@ async def _run_batch_inner(client, owner_id, src_chat, start_id, end_id, status_
                             gap = (PUBLIC_GAP if public_fast else FAST_GAP) + _gap_extra(owner_id)
                             _gap_ok(owner_id)  # v143
                         else:
-                            gap = SLOW_GAP
+                            gap = SLOW_GAP + _gap_extra(owner_id)
                         await _wait_activity(stats, gap,
                                              "⏳ Agli file")  # v160
             i += len(chunk)
@@ -10489,6 +10723,9 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
         # taaki har window ke buckets par wahi same code chale.
         async def _make_dest_card(_tid, _label):
             """Dest folder (topic) me per-file progress card banao.
+            v204: PER_FILE_CARD=0 (default) par skip — har file par card
+            banana/mitana/edit karna FloodWait badhata tha. Chahiye to
+            env PER_FILE_CARD=1 set karo.
             v138 FIX: pehle sirf send_message(reply_to=...) ek try tha —
             wo fail (jaise General me reply na ho paye) to card banta hi
             nahi tha aur koi error bhi nahi dikhta tha, isiliye user ko
@@ -10496,6 +10733,8 @@ async def _run_clone_inner(client, uid, src_chat, status_msg, only_topic=None, r
             raw rasta jo files bhejne me kaam karta hai
             (InputReplyToMessage), phir reply, phir plain send —
             card pakka banega, aur har fail log me dikhega."""
+            if not PER_FILE_CARD:
+                return None
             # v169: channel dest par topic/header reply nahi — plain
             # card seedha channel me banega. Folder (group topic) par
             # purana raw reply wala rasta hi chalega.
@@ -15889,9 +16128,12 @@ async def main():
         "ON — batch/clone ke baad destination par file pakki check hogi, "
         "band karna ho to VERIFY_COPIES=0"
         if VERIFY_COPIES else "OFF — VERIFY_COPIES=0"), flush=True)
-    print(f"👉 V203 STABILITY: {MULTI_PARTS} download parts, {UPLOAD_WORKERS} upload sessions; DC session READY check + long retry enabled", flush=True)
-    print(f"👉 V195 PARTS: {MULTI_PARTS} parts/file effective hain "
-          "(MULTI_PARTS env 1..2; default 2, higher values capped)", flush=True)
+    print(f"👉 V204 FAST + NO-FLOOD: MULTI_PARTS={MULTI_PARTS} (1..4), UPLOAD_WORKERS={UPLOAD_WORKERS} (1..4), "
+          f"CLIENT_WORKERS={CLIENT_WORKERS}, DL_PART_TIMEOUT={DL_PART_TIMEOUT}s, "
+          f"RATE_GAP_MS={RATE_GAP_MS}, FLOOD_WAIT_CAP={FLOOD_WAIT_CAP}s", flush=True)
+    print(f"👉 V204 MODES: PRIVATE_MULTI_DL={'ON' if PRIVATE_MULTI_DL else 'OFF'}, "
+          f"PRIVATE_STREAMING={'ON' if PRIVATE_STREAMING else 'OFF'}, "
+          f"PER_FILE_CARD={'ON' if PER_FILE_CARD else 'OFF'}", flush=True)
     print("👉 V193 WORKER BOT: " + (
         "env me token diya hai — start upar wali line me dikhega; "
         "worker ko destination/log group me admin banana padega"

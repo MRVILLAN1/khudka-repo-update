@@ -2,6 +2,8 @@ FROM python:3.11-slim
 
 ENV PYTHONUNBUFFERED=1
 ENV PIP_NO_CACHE_DIR=1
+# Koyeb Free (512MB RAM): glibc arena fragmentation kam rakhne ke liye
+ENV MALLOC_ARENA_MAX=2
 
 WORKDIR /app
 
