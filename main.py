@@ -11,6 +11,16 @@ import base64
 import hashlib
 import threading
 import random  # v192: FloodWait padding
+# v207: Sentry error tracking — SENTRY_DSN env ho tabhi chalega,
+# na ho to bot waise hi chalega (lite, koi bojh nahi).
+try:
+    _SENTRY_DSN = os.environ.get("SENTRY_DSN", "").strip()
+    if _SENTRY_DSN:
+        import sentry_sdk
+        sentry_sdk.init(dsn=_SENTRY_DSN, traces_sample_rate=0.0)
+        print("🛡️ Sentry: ON", flush=True)
+except Exception as _se:
+    print(f"Sentry start nahi hua: {_se}", flush=True)
 from aiohttp import web
 from pyrogram import Client, filters, idle, enums
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, BotCommand, MessageEntity
@@ -644,7 +654,7 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # v193: per-user settings (caption/thumbnail) + verification +
 # 8 parts option + worker bot + parallel files option.
 # v194: streaming transfer (default ON) + chat watch + UPI QR payment.
-VERSION = "v206"  # fast download + anti-FloodWait + Koyeb Free RAM/CPU tuning
+VERSION = "v207"  # fast download + anti-FloodWait + Koyeb Free RAM/CPU tuning
 _BOT_START_TIME = time.time()  # v177: /stats uptime ke liye
 ORDER_RETRY_ATTEMPTS = 3  # v174: fail file wahi ruk kar kul itni baar try hogi
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
