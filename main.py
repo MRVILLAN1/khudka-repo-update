@@ -644,7 +644,7 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # v193: per-user settings (caption/thumbnail) + verification +
 # 8 parts option + worker bot + parallel files option.
 # v194: streaming transfer (default ON) + chat watch + UPI QR payment.
-VERSION = "v205"  # fast download + anti-FloodWait + Koyeb Free RAM/CPU tuning
+VERSION = "v206"  # fast download + anti-FloodWait + Koyeb Free RAM/CPU tuning
 _BOT_START_TIME = time.time()  # v177: /stats uptime ke liye
 ORDER_RETRY_ATTEMPTS = 3  # v174: fail file wahi ruk kar kul itni baar try hogi
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
@@ -719,7 +719,7 @@ _TASK_SEM = asyncio.Semaphore(PARALLEL_TASKS)  # v172: ek saath batch/clone limi
 # edit se Telegram edit-FloodWait lagta tha aur card atak jata tha.
 # Animation thoda slow chalega, par card zinda rahega. Env se badal
 # sakte ho: PROGRESS_EVERY=1 purana behaviour dega.)
-PROGRESS_EVERY = _env_float("PROGRESS_EVERY", 10)  # v200 safe normal: card edit 10s me  # v172  # v165: atak-atak band
+PROGRESS_EVERY = _env_float("PROGRESS_EVERY", 3)  # v206 card step edit  # v200 safe normal: card edit 10s me  # v172  # v165: atak-atak band
 # v115: animation tick — har ASLI progress edit par +1. Frame isi se
 # chalta hai (time se nahi), isliye typewriter/blink hamesha aage badhta
 # hai, kabhi skip ya ulta nahi.
@@ -786,7 +786,7 @@ def _env_on192(name):
 CACHE_ENABLED = _env_on192("CACHE_ENABLED")
 RATE_LIMITER = _env_on192("RATE_LIMITER")
 JOB_STATES = _env_on192("JOB_STATES")
-RATE_GAP_MS = max(0, min(5000, _env_int("RATE_GAP_MS", 1000)))  # v205 lite gap  # v204 balanced anti-flood gap
+RATE_GAP_MS = max(0, min(2000, _env_int("RATE_GAP_MS", 350)))  # v206  # v204 balanced anti-flood gap
 CACHE_FILE = os.path.join(DATA_DIR, "cache_index.json")
 JOB_FILE = os.path.join(DATA_DIR, "job_states.json")
 # Cache chat: LOG_GROUP pehle (log copy wahi jaati hai, alag copy
@@ -809,7 +809,7 @@ STREAMING = _env_on192("STREAMING")
 # deta tha aur speed 1-2 MB/s tak gir jati thi). Band karna ho to env = 0.
 # v205 LITE: private multi-part/streaming default BAND (heavy task nahi,
 # bot lamba chale). Chahiye to env me =1 dalo.
-PRIVATE_MULTI_DL = os.environ.get("PRIVATE_MULTI_DL", "0").strip() in ("1", "true", "True")
+PRIVATE_MULTI_DL = os.environ.get("PRIVATE_MULTI_DL", "1").strip() in ("1", "true", "True")  # v206: 2 hisse, speed + no flood
 PRIVATE_STREAMING = os.environ.get("PRIVATE_STREAMING", "0").strip() in ("1", "true", "True")
 # v204: per-file "Preparing..." card delete+recreate har file par 4-5
 # extra API calls karta tha (FloodWait ka bada reason), jabki live card
@@ -3303,8 +3303,7 @@ async def progress_bar(
     # v205: card khud badlega, refresh dabana nahi padega — par edit
     # sirf % step badhne par (badi file 10%, chhoti 50%), v3 bot jaisa.
     # Isse bar chalta dikhega aur FloodWait bhi nahi aayega.
-    _target = dest_msg if dest_msg is not None else message
-    if _target is not None:
+    for _target in {id(x): x for x in (message, dest_msg) if x is not None}.values():
         _interval = (10 if total >= 100 * 1024 * 1024 else
                      20 if total >= 50 * 1024 * 1024 else
                      30 if total >= 10 * 1024 * 1024 else 50)
@@ -3835,7 +3834,7 @@ async def download_file_classic(user_client, info, prog_msg, stats=None, uid=Non
 # Keep a conservative ceiling: higher concurrency caused repeated
 # v204: default 3 (range 1..4) — cached DC sessions + shared DC FloodWait
 # cooldown keeps downloads fast AND prevents FloodWait storms.
-MULTI_PARTS = max(1, min(4, _env_int("MULTI_PARTS", 3)))  # v204: fast + safe via DC cooldown
+MULTI_PARTS = 2  # v206 lite: sirf 2 hisse  # v204: fast + safe via DC cooldown
 # v52: 10MB -> 1MB. 2026-10-28 logs me 5-9MB ke BIJZLI PDF (DC4) classic
 # path par ja rahe the, aur classic download_media HAR file par DC4 ko
 # naya auth-export karta hai -> ExportAuthorization FloodWait (121s...).
@@ -4024,7 +4023,7 @@ def _evict_media_sessions(user_client, dc_id=None):
 # karta hai (jaise multi download hota hai). FloodWait aaye to worker
 # shared DC cooldown ke saath wait karke retry karta hai — file fail nahi hoti.
 # UPLOAD_WORKERS env se 1..4 badla ja sakta hai (default 3); 1 = stock save_file.
-UPLOAD_WORKERS = max(1, min(4, _env_int("UPLOAD_WORKERS", 3)))  # v204: fast + safe via DC cooldown
+UPLOAD_WORKERS = 2  # v206 lite  # v204: fast + safe via DC cooldown
 # v177: Telethon fast_upload jaisa tez upload Pyrogram par hi —
 # har media session par ek saath itne parts hawa me (default 1,
 # max 2). FloodWait zyada aaye to env UPLOAD_PARTS_PER_SESSION=1 hi rakho.
