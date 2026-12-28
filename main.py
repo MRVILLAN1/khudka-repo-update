@@ -644,7 +644,7 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # v193: per-user settings (caption/thumbnail) + verification +
 # 8 parts option + worker bot + parallel files option.
 # v194: streaming transfer (default ON) + chat watch + UPI QR payment.
-VERSION = "v204"  # fast download + anti-FloodWait + Koyeb Free RAM/CPU tuning
+VERSION = "v205"  # fast download + anti-FloodWait + Koyeb Free RAM/CPU tuning
 _BOT_START_TIME = time.time()  # v177: /stats uptime ke liye
 ORDER_RETRY_ATTEMPTS = 3  # v174: fail file wahi ruk kar kul itni baar try hogi
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
@@ -786,7 +786,7 @@ def _env_on192(name):
 CACHE_ENABLED = _env_on192("CACHE_ENABLED")
 RATE_LIMITER = _env_on192("RATE_LIMITER")
 JOB_STATES = _env_on192("JOB_STATES")
-RATE_GAP_MS = max(0, min(2000, _env_int("RATE_GAP_MS", 350)))  # v204 balanced anti-flood gap
+RATE_GAP_MS = max(0, min(5000, _env_int("RATE_GAP_MS", 1000)))  # v205 lite gap  # v204 balanced anti-flood gap
 CACHE_FILE = os.path.join(DATA_DIR, "cache_index.json")
 JOB_FILE = os.path.join(DATA_DIR, "job_states.json")
 # Cache chat: LOG_GROUP pehle (log copy wahi jaati hai, alag copy
@@ -798,7 +798,7 @@ CACHE_CHAT_ID = LOG_GROUP_ID or _log_group_id_from_env(
 # ke download ek saath, delivery order sequential hi rahega),
 # WORKER_BOT_TOKEN optional dusra bot (value kabhi log nahi hogi).
 VERIFY_COPIES = _env_on192("VERIFY_COPIES")
-PARALLEL_FILES = max(1, min(3, _env_int("PARALLEL_FILES", 1)))
+PARALLEL_FILES = 1  # v205 LITE: ek time par ek hi file
 WORKER_BOT_TOKEN = os.environ.get("WORKER_BOT_TOKEN", "").strip()
 # v194 switches: STREAMING default ON (0 = purana download-phir-upload),
 # WATCH_POLL_SEC watch chakkar ka gap, UPI payment env se (code me
@@ -807,8 +807,10 @@ STREAMING = _env_on192("STREAMING")
 # v204: private sources par bhi cached-session multi-DL + streaming ON
 # (classic single-connection har file par ExportAuthorization FloodWait
 # deta tha aur speed 1-2 MB/s tak gir jati thi). Band karna ho to env = 0.
-PRIVATE_MULTI_DL = _env_on192("PRIVATE_MULTI_DL")
-PRIVATE_STREAMING = _env_on192("PRIVATE_STREAMING")
+# v205 LITE: private multi-part/streaming default BAND (heavy task nahi,
+# bot lamba chale). Chahiye to env me =1 dalo.
+PRIVATE_MULTI_DL = os.environ.get("PRIVATE_MULTI_DL", "0").strip() in ("1", "true", "True")
+PRIVATE_STREAMING = os.environ.get("PRIVATE_STREAMING", "0").strip() in ("1", "true", "True")
 # v204: per-file "Preparing..." card delete+recreate har file par 4-5
 # extra API calls karta tha (FloodWait ka bada reason), jabki live card
 # edit waise hi band hai. Default OFF; chahiye to PER_FILE_CARD=1.
@@ -3183,6 +3185,7 @@ async def _premium_card(uid, bot_client=None):
 
 # v118: abhi edit ho rahe messages (id) — overlap rokne ke liye.
 _EDITING = set()
+_CARD_STEP205 = {}  # v205: card edit sirf % step par
 
 
 async def _edit_async(msg, text):
@@ -3297,9 +3300,19 @@ async def progress_bar(
         stats=stats, extra_lines=_extra185)
     # v118 SPEED: beech wale edits background me — upload inka wait na kare.
     # Aakhri edit (100%) await karo, taaki wo "✅ Sent" se pehle pakka lage.
-    # v200: card live edit BAND — beech me edit nahi, flood nahi.
-    # Details Refresh button dabane par aur khatam ki report me milengi.
-    pass
+    # v205: card khud badlega, refresh dabana nahi padega — par edit
+    # sirf % step badhne par (badi file 10%, chhoti 50%), v3 bot jaisa.
+    # Isse bar chalta dikhega aur FloodWait bhi nahi aayega.
+    _target = dest_msg if dest_msg is not None else message
+    if _target is not None:
+        _interval = (10 if total >= 100 * 1024 * 1024 else
+                     20 if total >= 50 * 1024 * 1024 else
+                     30 if total >= 10 * 1024 * 1024 else 50)
+        _step = int(percentage // _interval) * _interval
+        _key = id(_target)
+        if _CARD_STEP205.get(_key) != _step or current >= total:
+            _CARD_STEP205[_key] = _step
+            asyncio.create_task(_edit_async(_target, _text))
 
 
 def parse_tg_link(link: str):
