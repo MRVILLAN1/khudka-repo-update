@@ -654,7 +654,7 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # v193: per-user settings (caption/thumbnail) + verification +
 # 8 parts option + worker bot + parallel files option.
 # v194: streaming transfer (default ON) + chat watch + UPI QR payment.
-VERSION = "v207"  # fast download + anti-FloodWait + Koyeb Free RAM/CPU tuning
+VERSION = "v208"  # fast download + anti-FloodWait + Koyeb Free RAM/CPU tuning
 _BOT_START_TIME = time.time()  # v177: /stats uptime ke liye
 ORDER_RETRY_ATTEMPTS = 3  # v174: fail file wahi ruk kar kul itni baar try hogi
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
@@ -3147,6 +3147,7 @@ async def _update_batch_status(status_msg, stats, force=False,
         if not force and (now - stats._last_status_update) < _min_gap:
             return
         stats._last_status_update = now
+    stats.status_msg208 = status_msg  # v208: auto card ke liye yaad rakho
     _kb = (_control_kb(stats.uid, skip_folder=skip_folder)
            if getattr(stats, "uid", None) else None)
     await safe_edit(status_msg, _status_card_text(stats, title=title),
@@ -3322,6 +3323,10 @@ async def progress_bar(
         if _CARD_STEP205.get(_key) != _step or current >= total:
             _CARD_STEP205[_key] = _step
             asyncio.create_task(_edit_async(_target, _text))
+            # v208: pinned status card bhi khud badle, refresh nahi dabana
+            _sm = getattr(stats, "status_msg208", None) if stats else None
+            if _sm is not None:
+                asyncio.create_task(_update_batch_status(_sm, stats))
 
 
 def parse_tg_link(link: str):
