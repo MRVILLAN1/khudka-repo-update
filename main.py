@@ -654,7 +654,7 @@ logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 # v193: per-user settings (caption/thumbnail) + verification +
 # 8 parts option + worker bot + parallel files option.
 # v194: streaming transfer (default ON) + chat watch + UPI QR payment.
-VERSION = "v208"  # fast download + anti-FloodWait + Koyeb Free RAM/CPU tuning
+VERSION = "v209"  # fast download + anti-FloodWait + Koyeb Free RAM/CPU tuning
 _BOT_START_TIME = time.time()  # v177: /stats uptime ke liye
 ORDER_RETRY_ATTEMPTS = 3  # v174: fail file wahi ruk kar kul itni baar try hogi
 # v91: user ne kaha "waisa hi krdo" — matlab chat me Downloading ID kabhi
@@ -729,7 +729,7 @@ _TASK_SEM = asyncio.Semaphore(PARALLEL_TASKS)  # v172: ek saath batch/clone limi
 # edit se Telegram edit-FloodWait lagta tha aur card atak jata tha.
 # Animation thoda slow chalega, par card zinda rahega. Env se badal
 # sakte ho: PROGRESS_EVERY=1 purana behaviour dega.)
-PROGRESS_EVERY = _env_float("PROGRESS_EVERY", 3)  # v206 card step edit  # v200 safe normal: card edit 10s me  # v172  # v165: atak-atak band
+PROGRESS_EVERY = _env_float("PROGRESS_EVERY", 10)  # v209 card 10s me ek baar  # v200 safe normal: card edit 10s me  # v172  # v165: atak-atak band
 # v115: animation tick — har ASLI progress edit par +1. Frame isi se
 # chalta hai (time se nahi), isliye typewriter/blink hamesha aage badhta
 # hai, kabhi skip ya ulta nahi.
@@ -3315,10 +3315,7 @@ async def progress_bar(
     # sirf % step badhne par (badi file 10%, chhoti 50%), v3 bot jaisa.
     # Isse bar chalta dikhega aur FloodWait bhi nahi aayega.
     for _target in {id(x): x for x in (message, dest_msg) if x is not None}.values():
-        _interval = (10 if total >= 100 * 1024 * 1024 else
-                     20 if total >= 50 * 1024 * 1024 else
-                     30 if total >= 10 * 1024 * 1024 else 50)
-        _step = int(percentage // _interval) * _interval
+        _step = int(percentage)  # v209: time gate (10s) hi kaafi hai
         _key = id(_target)
         if _CARD_STEP205.get(_key) != _step or current >= total:
             _CARD_STEP205[_key] = _step
@@ -4589,8 +4586,13 @@ def _flood_seconds(err_text):
     """FloodWait error string se wait seconds nikalo (None = FloodWait nahi)."""
     if not err_text:
         return None
-    if "FLOOD_WAIT" not in err_text and "FloodWait" not in err_text:
+    # v209: FLOOD_PREMIUM_WAIT bhi FloodWait hi hai
+    if ("FLOOD_WAIT" not in err_text and "FloodWait" not in err_text
+            and "FLOOD_PREMIUM_WAIT" not in err_text):
         return None
+    m = re.search(r"wait (\d+) seconds", err_text)
+    if m:
+        return int(m.group(1))
     m = re.search(r"wait of (\d+) seconds", err_text)
     if m:
         return int(m.group(1))
@@ -4675,6 +4677,23 @@ async def download_file(user_client, info, prog_msg, stats=None, uid=None, bot_c
                     print(f"Multi download stale file_ref ({msg_id}): {e} — "
                           "skipping classic, refreshing directly", flush=True)
                     return None
+                # v209: flood par classic slow raste par mat jao —
+                # utna ruk kar multi se hi ek baar dobara
+                _fw209 = _flood_seconds(str(e))
+                if _fw209 is not None and _fw209 <= 900:
+                    print(f"[RETRY] Multi flood {msg_id}: {_fw209}s wait, "
+                          "phir multi dobara", flush=True)
+                    await asyncio.sleep(_fw209 + 2)
+                    try:
+                        async with _MULTI_DL_LOCK:
+                            dl_path = await _download_multi(
+                                user_client, info, prog_msg, stats, uid,
+                                bot_client, dm_prog,
+                                cancel_event=cancel_event)
+                        info["file_path"] = dl_path
+                        return dl_path
+                    except Exception as e2:
+                        info["download_error"] = str(e2)
                 print(f"Multi download fail ({msg_id}), classic par ja raha: {e}",
                       flush=True)
         return await download_file_classic(
